@@ -917,9 +917,9 @@ local function buildUIForPlayer(color)
     local inputId = getUIInputId(color)
     local statusId = getUIStatusId(color)
 
-    -- TTS Panel does NOT render background colors. VerticalLayout DOES.
-    -- Outer Panel handles dragging/visibility; inner VerticalLayout provides
-    -- the dark background; inner Panel holds absolutely-positioned children.
+    -- Use <Image image="importer_bg"> with dark color tint for backgrounds.
+    -- This is the only reliable way to get dark backgrounds in TTS global UI.
+    -- Panel/VerticalLayout color attributes do NOT render in global UI.
     local xmlStr = [[
 <Panel id="]] .. panelId .. [["
        width="620" height="580"
@@ -928,97 +928,94 @@ local function buildUIForPlayer(color)
        returnToOriginalPositionWhenReleased="false"
        active="true">
 
-  <VerticalLayout rectAlignment="MiddleCenter" width="620" height="580"
-                  color="rgba(18,18,22,0.97)"
-                  padding="0 0 0 0"
-                  childForceExpandWidth="false"
-                  childForceExpandHeight="false">
+  <!-- Dark background (image tinted near-black) -->
+  <Image image="importer_bg" color="rgba(0.07,0.07,0.085,0.97)"
+         preserveAspect="false" rectAlignment="MiddleCenter"
+         width="620" height="580" raycastTarget="false" />
 
-    <Panel minWidth="620" minHeight="580" preferredWidth="620" preferredHeight="580"
-           flexibleWidth="0" flexibleHeight="0">
+  <!-- Top accent bar -->
+  <Image image="importer_bg" color="rgba(0.31,0.63,0.31,0.9)"
+         preserveAspect="false" rectAlignment="UpperLeft"
+         offsetXY="0 0" width="620" height="4" raycastTarget="false" />
 
-      <!-- Top accent bar -->
-      <VerticalLayout rectAlignment="UpperLeft" offsetXY="0 0" width="620" height="4"
-                      color="rgba(80,160,80,0.9)" padding="0 0 0 0" />
+  <!-- Title -->
+  <Text text="MTG Deck Importer" fontSize="24" fontStyle="Bold" color="#E0E0E0"
+        alignment="MiddleLeft" rectAlignment="UpperLeft"
+        offsetXY="20 -14" width="400" height="36" />
 
-      <!-- Title -->
-      <Text text="MTG Deck Importer" fontSize="24" fontStyle="Bold" color="#E0E0E0"
-            alignment="MiddleLeft" rectAlignment="UpperLeft"
-            offsetXY="20 -14" width="400" height="36" />
+  <!-- Version -->
+  <Text text="v]] .. AutoUpdater.version .. [["
+        fontSize="14" color="#707070" alignment="MiddleLeft"
+        rectAlignment="UpperLeft" offsetXY="240 -20" width="100" height="24" />
 
-      <!-- Version -->
-      <Text text="v]] .. AutoUpdater.version .. [["
-            fontSize="14" color="#707070" alignment="MiddleLeft"
-            rectAlignment="UpperLeft" offsetXY="240 -20" width="100" height="24" />
+  <!-- Close button -->
+  <Button onClick="]] .. guid .. "/" .. closeCallbackName .. [["
+          text="X" fontSize="18" fontStyle="Bold"
+          rectAlignment="UpperLeft" offsetXY="580 -10" width="30" height="30"
+          colors="rgba(0.63,0.16,0.16,0.9)|rgba(0.86,0.24,0.24,1)|rgba(0.47,0.12,0.12,0.9)|rgba(0.31,0.08,0.08,0.5)"
+          textColor="#DDDDDD" />
 
-      <!-- Close button -->
-      <Button onClick="]] .. guid .. "/" .. closeCallbackName .. [["
-              text="X" fontSize="18" fontStyle="Bold"
-              rectAlignment="UpperLeft" offsetXY="580 -10" width="30" height="30"
-              colors="rgba(160,40,40,0.9)|rgba(220,60,60,1)|rgba(120,30,30,0.9)|rgba(80,20,20,0.5)"
-              textColor="#DDDDDD" />
+  <!-- Instructions label -->
+  <Text text="Paste your deck list below:" fontSize="16" color="#AAAAAA"
+        alignment="MiddleLeft" rectAlignment="UpperLeft"
+        offsetXY="20 -54" width="300" height="22" />
 
-      <!-- Instructions label -->
-      <Text text="Paste your deck list below:" fontSize="16" color="#AAAAAA"
-            alignment="MiddleLeft" rectAlignment="UpperLeft"
-            offsetXY="20 -54" width="300" height="22" />
+  <!-- Format help tooltip -->
+  <Text text="[?]" fontSize="16" color="#5588DD"
+        alignment="MiddleLeft" rectAlignment="UpperLeft"
+        offsetXY="320 -54" width="30" height="22"
+        tooltipPosition="Left" tooltipBackgroundColor="rgb(0,0,0)"
+        tooltip="Supported formats:&#10;1. Simple: 4 Lightning Bolt&#10;2. With x: 4x Lightning Bolt&#10;3. .dec: 1 [M10] Lightning Bolt&#10;4. Arena: 1 Lightning Bolt (M10) 146&#10;5. Name only: Lightning Bolt&#10;&#10;Section headers:&#10;  Sideboard / Commander / Companion&#10;  // Sideboard (comment-style)&#10;  SB: 4 Lightning Bolt (inline prefix)&#10;&#10;Blank line = sideboard separator (Arena).&#10;DFC: use front face name." />
 
-      <!-- Format help tooltip -->
-      <Text text="[?]" fontSize="16" color="#5588DD"
-            alignment="MiddleLeft" rectAlignment="UpperLeft"
-            offsetXY="320 -54" width="30" height="22"
-            tooltipPosition="Left" tooltipBackgroundColor="rgb(0,0,0)"
-            tooltip="Supported formats:&#10;1. Simple: 4 Lightning Bolt&#10;2. With x: 4x Lightning Bolt&#10;3. .dec: 1 [M10] Lightning Bolt&#10;4. Arena: 1 Lightning Bolt (M10) 146&#10;5. Name only: Lightning Bolt&#10;&#10;Section headers:&#10;  Sideboard / Commander / Companion&#10;  // Sideboard (comment-style)&#10;  SB: 4 Lightning Bolt (inline prefix)&#10;&#10;Blank line = sideboard separator (Arena).&#10;DFC: use front face name." />
+  <!-- Input field dark background -->
+  <Image image="importer_bg" color="rgba(0.11,0.11,0.125,0.98)"
+         preserveAspect="false" rectAlignment="UpperLeft"
+         offsetXY="20 -82" width="580" height="368" raycastTarget="false" />
 
-      <!-- Input field background (VerticalLayout for dark bg) -->
-      <VerticalLayout rectAlignment="UpperLeft" offsetXY="20 -82" width="580" height="368"
-                      color="rgba(28,28,32,0.98)" padding="0 0 0 0"
-                      childForceExpandWidth="true" childForceExpandHeight="true">
-        <InputField id="]] .. inputId .. [["
-                    onEndEdit="]] .. guid .. "/" .. inputCallbackName .. [["
-                    onValueChanged="]] .. guid .. "/" .. inputLiveCallbackName .. [["
-                    lineType="MultiLineNewline"
-                    placeholder="4 Lightning Bolt&#10;4 Counterspell&#10;2 Treasure Map&#10;...&#10;&#10;Sideboard&#10;2 Negate"
-                    fontSize="16"
-                    colors="rgba(28,28,32,0.98)|rgba(32,32,38,1)|rgba(28,28,32,0.98)|rgba(22,22,26,0.6)"
-                    textColor="#D0D0D0"
-                    caretWidth="2"
-                    caretColor="#88CC88"
-                    selectionColor="rgba(80,140,80,0.4)" />
-      </VerticalLayout>
+  <!-- Deck list input -->
+  <InputField id="]] .. inputId .. [["
+              onEndEdit="]] .. guid .. "/" .. inputCallbackName .. [["
+              onValueChanged="]] .. guid .. "/" .. inputLiveCallbackName .. [["
+              lineType="MultiLineNewline"
+              placeholder="4 Lightning Bolt&#10;4 Counterspell&#10;2 Treasure Map&#10;...&#10;&#10;Sideboard&#10;2 Negate"
+              fontSize="16" rectAlignment="UpperLeft"
+              offsetXY="20 -82" width="580" height="368"
+              colors="rgba(0.11,0.11,0.125,0.98)|rgba(0.13,0.13,0.15,1)|rgba(0.11,0.11,0.125,0.98)|rgba(0.09,0.09,0.1,0.6)"
+              textColor="#D0D0D0"
+              caretWidth="2"
+              caretColor="#88CC88"
+              selectionColor="rgba(0.31,0.55,0.31,0.4)" />
 
-      <!-- Status text -->
-      <Text id="]] .. statusId .. [["
-            text="" fontSize="15" color="#CCCCCC"
-            alignment="MiddleLeft" rectAlignment="UpperLeft"
-            offsetXY="20 -462" width="380" height="30" />
+  <!-- Status text -->
+  <Text id="]] .. statusId .. [["
+        text="" fontSize="15" color="#CCCCCC"
+        alignment="MiddleLeft" rectAlignment="UpperLeft"
+        offsetXY="20 -462" width="380" height="30" />
 
-      <!-- Clear button -->
-      <Button onClick="]] .. guid .. "/" .. clearCallbackName .. [["
-              text="Clear" fontSize="16"
-              rectAlignment="UpperLeft" offsetXY="410 -460" width="80" height="34"
-              colors="rgba(55,55,60,0.95)|rgba(75,75,82,1)|rgba(45,45,50,0.95)|rgba(35,35,40,0.5)"
-              textColor="#AAAAAA" />
+  <!-- Clear button -->
+  <Button onClick="]] .. guid .. "/" .. clearCallbackName .. [["
+          text="Clear" fontSize="16"
+          rectAlignment="UpperLeft" offsetXY="410 -460" width="80" height="34"
+          colors="rgba(0.22,0.22,0.24,0.95)|rgba(0.29,0.29,0.32,1)|rgba(0.18,0.18,0.20,0.95)|rgba(0.14,0.14,0.16,0.5)"
+          textColor="#AAAAAA" />
 
-      <!-- Import button -->
-      <Button onClick="]] .. guid .. "/" .. importCallbackName .. [["
-              text="IMPORT" fontSize="20" fontStyle="Bold"
-              rectAlignment="UpperLeft" offsetXY="500 -456" width="100" height="40"
-              colors="rgba(30,110,30,0.95)|rgba(40,150,40,1)|rgba(25,90,25,0.95)|rgba(20,60,20,0.5)"
-              textColor="#DDFFDD" />
+  <!-- Import button -->
+  <Button onClick="]] .. guid .. "/" .. importCallbackName .. [["
+          text="IMPORT" fontSize="20" fontStyle="Bold"
+          rectAlignment="UpperLeft" offsetXY="500 -456" width="100" height="40"
+          colors="rgba(0.12,0.43,0.12,0.95)|rgba(0.16,0.59,0.16,1)|rgba(0.10,0.35,0.10,0.95)|rgba(0.08,0.24,0.08,0.5)"
+          textColor="#DDFFDD" />
 
-      <!-- Bottom info -->
-      <Text text="Cards fetched from Scryfall API  |  Compatible with MTG Deck Box"
-            fontSize="12" color="#555555" alignment="MiddleCenter"
-            rectAlignment="UpperLeft" offsetXY="20 -505" width="580" height="20" />
+  <!-- Bottom info -->
+  <Text text="Cards fetched from Scryfall API  |  Compatible with MTG Deck Box"
+        fontSize="12" color="#555555" alignment="MiddleCenter"
+        rectAlignment="UpperLeft" offsetXY="20 -505" width="580" height="20" />
 
-      <!-- Keyboard hint -->
-      <Text text="Tip: Paste with Ctrl+V, then click outside the text box before clicking Import."
-            fontSize="12" color="#555555" alignment="MiddleCenter"
-            rectAlignment="UpperLeft" offsetXY="20 -530" width="580" height="20" />
+  <!-- Keyboard hint -->
+  <Text text="Tip: Paste with Ctrl+V, then click outside the text box before clicking Import."
+        fontSize="12" color="#555555" alignment="MiddleCenter"
+        rectAlignment="UpperLeft" offsetXY="20 -530" width="580" height="20" />
 
-    </Panel>
-  </VerticalLayout>
 </Panel>
 ]]
 
