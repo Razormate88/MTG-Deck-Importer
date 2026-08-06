@@ -1,132 +1,118 @@
 -- ============================================================
---  MTG Deck Importer
---  Parses deck lists and fetches cards from Scryfall API.
---  Compatible with MTG Booster Box card generation system
---  and MTG Deck Box DFC transform support.
+--  MTG Deck Importer for Tabletop Simulator
+--  Version 2.0.0
+--
+--  Parses common MTG deck-list formats, resolves exact cards
+--  through Scryfall, and spawns TTS-ready deck objects.
+--
+--  Compatible with Razormate's MTG Deck Box DFC transform
+--  memo format and MTG Booster Box card object format.
 -- ============================================================
 
-local AutoUpdater = {
-    name = "Razormate's MTG Deck Importer",
-    version = "1.0.0",
-    versionUrl = "https://raw.githubusercontent.com/Razormate88/MTG-Deck-Importer/refs/heads/main/MTG-Deck-Importer.ver",
-    scriptUrl = "https://raw.githubusercontent.com/Razormate88/MTG-Deck-Importer/refs/heads/main/MTG-Deck-Importer.lua",
-    debug = false,
-
-    run = function(self, host)
-        self.host = host
-        if not self.host then
-            self:error("host not set")
-            return
-        end
-        self:checkForUpdate()
-    end,
-
-    checkForUpdate = function(self)
-        WebRequest.get(self.versionUrl, function(request)
-            if request.response_code ~= 200 then
-                self:error("Failed to check version (" .. tostring(request.response_code) .. ": " .. tostring(request.error) .. ")")
-                return
-            end
-
-            local remoteVersion = (request.text or ""):match("[^\r\n]+") or ""
-            remoteVersion = remoteVersion:gsub("^%s+", ""):gsub("%s+$", "")
-
-            if remoteVersion ~= "" and self:isNewerVersion(remoteVersion) then
-                self:fetchNewScript(remoteVersion)
-            end
-        end)
-    end,
-
-    isNewerVersion = function(self, remoteVersion)
-        local function splitVersion(v)
-            local parts = {}
-            for num in tostring(v or ""):gmatch("(%d+)") do
-                table.insert(parts, tonumber(num) or 0)
-            end
-            return parts
-        end
-
-        local remoteParts = splitVersion(remoteVersion)
-        local localParts = splitVersion(self.version)
-        local maxLen = math.max(#remoteParts, #localParts)
-
-        for i = 1, maxLen do
-            local rv = remoteParts[i] or 0
-            local lv = localParts[i] or 0
-            if rv > lv then return true end
-            if rv < lv then return false end
-        end
-
-        return false
-    end,
-
-    fetchNewScript = function(self, newVersion)
-        WebRequest.get(self.scriptUrl, function(request)
-            if request.response_code ~= 200 then
-                self:error("Failed to fetch new script (" .. tostring(request.response_code) .. ": " .. tostring(request.error) .. ")")
-                return
-            end
-
-            local newScript = request.text or ""
-            if newScript == "" then
-                self:error("New script is empty")
-                return
-            end
-
-            self.host.setLuaScript(newScript)
-            self:print("Updated to version " .. tostring(newVersion))
-
-            Wait.condition(function()
-                if self.host then
-                    self.host.reload()
-                end
-            end, function()
-                return not self.host or self.host.resting
-            end)
-        end)
-    end,
-
-    print = function(self, message)
-        print(self.name .. ": " .. tostring(message))
-    end,
-
-    error = function(self, message)
-        if self.debug then
-            error(self.name .. ": " .. tostring(message))
-        else
-            print(self.name .. " ERROR: " .. tostring(message))
-        end
-    end,
-}
-
+local SCRIPT_VERSION = "2.0.0"
+local SCRIPT_MARKER = "RAZORMATE_MTG_DECK_IMPORTER"
 
 -- ============================================================
 --  Configuration
 -- ============================================================
 
-local config = {
-    backURL = 'https://steamusercontent-a.akamaihd.net/ugc/1647720103762682461/35EF6E87970E2A5D6581E7D96A99F8A575B7A15F/',
-    apiCollectionURL = 'https://api.scryfall.com/cards/collection',
-    apiNamedURL = 'https://api.scryfall.com/cards/named?fuzzy=',
-    batchSize = 75,
-    requestSpacingSeconds = 0.15,
-    imageQuality = 'large',
+local CONFIG = {
+    debug = false,
+
+    card = {
+        backURL = "https://steamusercontent-a.akamaihd.net/ugc/1647720103762682461/35EF6E87970E2A5D6581E7D96A99F8A575B7A15F/",
+        imageQuality = "large", -- small, normal, large, png, art_crop, border_crop
+        cacheBustLowResolution = true,
+    },
+
+    scryfall = {
+        collectionURL = "https://api.scryfall.com/cards/collection",
+        batchSize = 75,                 -- Scryfall hard limit is 75.
+        minimumRequestInterval = 0.13, -- One global queue; stays below 10 requests/sec.
+        requestTimeoutSeconds = 30,
+        maxAttempts = 4,
+        retryBaseSeconds = 0.75,
+        retryMaxSeconds = 8,
+    },
+
+    importer = {
+        maxInputCharacters = 60000,
+        maxInputLines = 2000,
+        maxCopiesPerEntry = 250,
+        maxTotalCards = 1000,
+        maxUniqueCards = 1000,
+        importTimeoutSeconds = 240,
+        blankLineStartsSideboard = true,
+        allowPointerSpawnFallback = true,
+        cleanupPartialSpawnsOnFailure = true,
+        persistDrafts = true,
+    },
+
+    spawn = {
+        distanceForwardFromHand = 5,
+        heightAboveAnchor = 2,
+        sectionSpacing = 4,
+        delayBetweenObjects = 0.08,
+    },
+
+    updater = {
+        enabled = true,
+        mode = "notify", -- "notify" is safest. Change to "install" for validated auto-install.
+        versionURL = "https://raw.githubusercontent.com/Razormate88/MTG-Deck-Importer/refs/heads/main/MTG-Deck-Importer.ver",
+        scriptURL = "https://raw.githubusercontent.com/Razormate88/MTG-Deck-Importer/refs/heads/main/MTG-Deck-Importer.lua",
+        minimumScriptBytes = 5000,
+        maximumScriptBytes = 500000,
+        idleInstallChecks = 60,
+    },
+
+    ui = {
+        backgroundURL = "https://steamusercontent-a.akamaihd.net/ugc/1647720103762682461/35EF6E87970E2A5D6581E7D96A99F8A575B7A15F/",
+        panelWidth = 650,
+        panelHeight = 625,
+    },
 }
 
--- Per-player import state
-local importState = {}
+local PLAYER_COLORS = {
+    "White", "Brown", "Red", "Orange", "Yellow", "Green",
+    "Teal", "Blue", "Purple", "Pink", "Grey", "Black",
+}
 
+local FETCH_SECTION_ORDER = { "main", "sideboard", "commander", "companion" }
+
+local SECTION_LABELS = {
+    main = "Main Deck",
+    sideboard = "Sideboard",
+    commander = "Commander",
+    companion = "Companion",
+    maybeboard = "Maybeboard",
+}
+
+local MESSAGE_COLORS = {
+    info = { 1.0, 1.0, 0.4 },
+    success = { 0.3, 1.0, 0.3 },
+    warning = { 1.0, 0.65, 0.2 },
+    error = { 1.0, 0.3, 0.3 },
+}
+
+-- Forward declarations for modules that reference one another.
+local UIManager
+local ImportManager
+local isSystemBusy = function() return false end
 
 -- ============================================================
 --  Utility Helpers
 -- ============================================================
 
-local function trim(s)
-    return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+local function trim(value)
+    return tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
 local function safeUpper(value)
     return string.upper(tostring(value or ""))
+end
+
+local function normalizeNewlines(value)
+    return tostring(value or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
 end
 
 local function safeDecode(text)
@@ -136,474 +122,1165 @@ local function safeDecode(text)
     return nil
 end
 
-local function makeHeaders()
+local function safeEncode(value)
+    local ok, encoded = pcall(JSON.encode, value)
+    if ok then return encoded end
+    return nil
+end
+
+local function deepCopy(value, seen)
+    if type(value) ~= "table" then return value end
+
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+
+    local result = {}
+    seen[value] = result
+
+    for key, child in pairs(value) do
+        result[deepCopy(key, seen)] = deepCopy(child, seen)
+    end
+
+    return result
+end
+
+local function tableCount(value)
+    local count = 0
+    for _ in pairs(value or {}) do count = count + 1 end
+    return count
+end
+
+local function containsValue(list, target)
+    for _, value in ipairs(list or {}) do
+        if value == target then return true end
+    end
+    return false
+end
+
+local function clamp(value, minimum, maximum)
+    return math.max(minimum, math.min(maximum, value))
+end
+
+local function firstLine(value)
+    return tostring(value or ""):match("[^\r\n]+") or ""
+end
+
+local function cleanText(value)
+    return normalizeNewlines(value):gsub("%z", "")
+end
+
+local function truncate(value, maximumLength)
+    value = tostring(value or "")
+    if #value <= maximumLength then return value end
+    return value:sub(1, math.max(0, maximumLength - 3)) .. "..."
+end
+
+local function joinLimited(values, maximumItems, maximumCharacters)
+    local output = {}
+    local totalCharacters = 0
+
+    for index, value in ipairs(values or {}) do
+        if index > maximumItems then
+            table.insert(output, "and " .. tostring(#values - maximumItems) .. " more")
+            break
+        end
+
+        local text = tostring(value or "unknown")
+        local projected = totalCharacters + #text + ((#output > 0) and 2 or 0)
+        if projected > maximumCharacters then
+            table.insert(output, "...")
+            break
+        end
+
+        table.insert(output, text)
+        totalCharacters = projected
+    end
+
+    return table.concat(output, ", ")
+end
+
+local function makeVector(x, y, z)
+    if Vector then return Vector(x, y, z) end
+    return { x = x, y = y, z = z }
+end
+
+local function vectorXYZ(value)
+    if not value then return 0, 0, 0 end
+    return value.x or value[1] or 0,
+           value.y or value[2] or 0,
+           value.z or value[3] or 0
+end
+
+local function vectorAdd(left, right)
+    local lx, ly, lz = vectorXYZ(left)
+    local rx, ry, rz = vectorXYZ(right)
+    return makeVector(lx + rx, ly + ry, lz + rz)
+end
+
+local function vectorScale(value, scalar)
+    local x, y, z = vectorXYZ(value)
+    return makeVector(x * scalar, y * scalar, z * scalar)
+end
+
+local function logMessage(level, message)
+    local text = "[MTG Deck Importer v" .. SCRIPT_VERSION .. "] " .. tostring(message)
+    if level == "debug" and not CONFIG.debug then return end
+    print(text)
+end
+
+local function broadcast(color, message, kind)
+    local tint = MESSAGE_COLORS[kind or "info"] or MESSAGE_COLORS.info
+    if color and color ~= "" then
+        broadcastToColor(tostring(message), color, tint)
+    else
+        broadcastToAll(tostring(message), tint)
+    end
+end
+
+local function notifyHosts(message, kind)
+    local sent = false
+    for _, color in ipairs(PLAYER_COLORS) do
+        local player = Player[color]
+        if player and player.host then
+            broadcast(color, message, kind)
+            sent = true
+        end
+    end
+
+    if not sent then
+        logMessage(kind or "info", message)
+    end
+end
+
+local function safeInvoke(label, callback)
+    local ok, result = pcall(callback)
+    if not ok then
+        logMessage("error", label .. ": " .. tostring(result))
+        return false, result
+    end
+    return true, result
+end
+
+-- ============================================================
+--  Safe Auto-Updater
+--  Default behavior is notification-only. Auto-install is opt-in.
+-- ============================================================
+
+local AutoUpdater = {
+    name = "Razormate's MTG Deck Importer",
+    host = nil,
+    pendingVersion = nil,
+    checking = false,
+}
+
+function AutoUpdater:splitVersion(version)
+    local parts = {}
+    for number in tostring(version or ""):gmatch("(%d+)") do
+        table.insert(parts, tonumber(number) or 0)
+    end
+    return parts
+end
+
+function AutoUpdater:isNewerVersion(remoteVersion)
+    local remoteParts = self:splitVersion(remoteVersion)
+    local localParts = self:splitVersion(SCRIPT_VERSION)
+    local maximum = math.max(#remoteParts, #localParts)
+
+    for index = 1, maximum do
+        local remoteValue = remoteParts[index] or 0
+        local localValue = localParts[index] or 0
+        if remoteValue > localValue then return true end
+        if remoteValue < localValue then return false end
+    end
+
+    return false
+end
+
+function AutoUpdater:validateDownloadedScript(scriptText, expectedVersion)
+    if type(scriptText) ~= "string" then
+        return false, "Downloaded script was not text."
+    end
+
+    if #scriptText < CONFIG.updater.minimumScriptBytes then
+        return false, "Downloaded script was unexpectedly small."
+    end
+
+    if #scriptText > CONFIG.updater.maximumScriptBytes then
+        return false, "Downloaded script exceeded the configured safety limit."
+    end
+
+    if not scriptText:find(SCRIPT_MARKER, 1, true) then
+        return false, "Downloaded script did not contain the expected importer marker."
+    end
+
+    local expectedDeclaration = 'local SCRIPT_VERSION = "' .. tostring(expectedVersion) .. '"'
+    if not scriptText:find(expectedDeclaration, 1, true) then
+        return false, "Downloaded script version did not match the version manifest."
+    end
+
+    return true
+end
+
+function AutoUpdater:installWhenIdle(version, scriptText, checksRemaining)
+    checksRemaining = checksRemaining or CONFIG.updater.idleInstallChecks
+
+    if not self.host then
+        logMessage("error", "Updater could not install because the host object no longer exists.")
+        return
+    end
+
+    if isSystemBusy() or not self.host.resting then
+        if checksRemaining <= 0 then
+            notifyHosts(
+                "Update " .. tostring(version) .. " was downloaded but not installed because the importer stayed busy.",
+                "warning"
+            )
+            return
+        end
+
+        Wait.time(function()
+            self:installWhenIdle(version, scriptText, checksRemaining - 1)
+        end, 1)
+        return
+    end
+
+    local ok, err = pcall(function()
+        self.host.setLuaScript(scriptText)
+    end)
+
+    if not ok then
+        notifyHosts("Failed to install importer update: " .. tostring(err), "error")
+        return
+    end
+
+    notifyHosts("MTG Deck Importer updated to v" .. tostring(version) .. ". Reloading object...", "success")
+
+    Wait.time(function()
+        if self.host then self.host.reload() end
+    end, 0.5)
+end
+
+function AutoUpdater:fetchAndMaybeInstall(version)
+    WebRequest.get(CONFIG.updater.scriptURL, function(request)
+        safeInvoke("Updater script callback", function()
+            if request.is_error or tonumber(request.response_code) ~= 200 then
+                notifyHosts(
+                    "Could not download importer update v" .. tostring(version) .. ". HTTP " ..
+                    tostring(request.response_code or 0) .. ": " .. tostring(request.error or "unknown error"),
+                    "error"
+                )
+                return
+            end
+
+            local scriptText = request.text or ""
+            local valid, validationError = self:validateDownloadedScript(scriptText, version)
+            if not valid then
+                notifyHosts("Importer update rejected: " .. tostring(validationError), "error")
+                return
+            end
+
+            self:installWhenIdle(version, scriptText)
+        end)
+    end)
+end
+
+function AutoUpdater:checkForUpdate(requestingColor)
+    if not CONFIG.updater.enabled or self.checking then return end
+    self.checking = true
+
+    WebRequest.get(CONFIG.updater.versionURL, function(request)
+        self.checking = false
+
+        safeInvoke("Updater version callback", function()
+            if request.is_error or tonumber(request.response_code) ~= 200 then
+                if requestingColor then
+                    broadcast(
+                        requestingColor,
+                        "Update check failed. HTTP " .. tostring(request.response_code or 0) .. ": " ..
+                        tostring(request.error or "unknown error"),
+                        "warning"
+                    )
+                else
+                    logMessage(
+                        "warning",
+                        "Update check failed (HTTP " .. tostring(request.response_code or 0) .. ")."
+                    )
+                end
+                return
+            end
+
+            local remoteVersion = trim(firstLine(request.text))
+            if remoteVersion == "" then
+                logMessage("warning", "Update manifest was empty.")
+                return
+            end
+
+            if not self:isNewerVersion(remoteVersion) then
+                if requestingColor then
+                    broadcast(requestingColor, "MTG Deck Importer v" .. SCRIPT_VERSION .. " is current.", "success")
+                end
+                return
+            end
+
+            self.pendingVersion = remoteVersion
+
+            if CONFIG.updater.mode == "install" then
+                notifyHosts("Validated importer update v" .. remoteVersion .. " is available; downloading...", "info")
+                self:fetchAndMaybeInstall(remoteVersion)
+            else
+                notifyHosts(
+                    "MTG Deck Importer v" .. remoteVersion .. " is available. " ..
+                    "This script is configured for notification-only updates.",
+                    "info"
+                )
+            end
+        end)
+    end)
+end
+
+function AutoUpdater:run(host)
+    self.host = host
+    if not CONFIG.updater.enabled or not host then return end
+
+    Wait.time(function()
+        self:checkForUpdate(nil)
+    end, 1)
+end
+
+-- ============================================================
+--  Global Request Scheduler
+--  All Scryfall traffic passes through this single queue.
+-- ============================================================
+
+local RequestScheduler = {
+    queue = {},
+    active = false,
+    activeTag = nil,
+}
+
+function RequestScheduler:enqueue(tag, label, task, onCrash)
+    table.insert(self.queue, {
+        tag = tag,
+        label = label or "request",
+        task = task,
+        onCrash = onCrash,
+    })
+    self:pump()
+end
+
+function RequestScheduler:cancelTag(tag)
+    if not tag then return end
+
+    local retained = {}
+    for _, item in ipairs(self.queue) do
+        if item.tag ~= tag then
+            table.insert(retained, item)
+        end
+    end
+    self.queue = retained
+end
+
+function RequestScheduler:isBusy()
+    return self.active or #self.queue > 0
+end
+
+function RequestScheduler:pump()
+    if self.active or #self.queue == 0 then return end
+
+    local item = table.remove(self.queue, 1)
+    self.active = true
+    self.activeTag = item.tag
+
+    local completed = false
+    local function done()
+        if completed then return end
+        completed = true
+
+        Wait.time(function()
+            self.active = false
+            self.activeTag = nil
+            self:pump()
+        end, CONFIG.scryfall.minimumRequestInterval)
+    end
+
+    local ok, err = pcall(item.task, done)
+    if not ok then
+        logMessage("error", "Request scheduler task failed (" .. item.label .. "): " .. tostring(err))
+        done()
+        if item.onCrash then
+            safeInvoke("Request scheduler crash callback", function()
+                item.onCrash(err)
+            end)
+        end
+    end
+end
+
+-- ============================================================
+--  Scryfall HTTP Client
+-- ============================================================
+
+local ScryfallAPI = {}
+
+function ScryfallAPI.makeHeaders()
     return {
-        ["User-Agent"] = "Razormate MTG Deck Importer",
+        ["User-Agent"] = "Razormate-MTG-Deck-Importer/" .. SCRIPT_VERSION ..
+            " (+https://github.com/Razormate88/MTG-Deck-Importer)",
         ["Accept"] = "application/json",
         ["Content-Type"] = "application/json",
     }
 end
 
-
--- ============================================================
---  Card Data Builder
---  Mirrors PackBuilder from MTG Booster Boxes exactly so cards
---  are compatible with MTG Deck Box DFC transform (T button).
--- ============================================================
-
-local CardBuilder = {}
-
-CardBuilder.formattedName = function(face, typeSuffix)
-    return string.format(
-        '%s\n%s CMC %s%s',
-        (face.name or ""):gsub('"', ''),
-        face.type_line or "",
-        tostring(face.cmc or 0),
-        typeSuffix and (" " .. typeSuffix) or ""
-    ):gsub('%s+$', '')
+function ScryfallAPI.isTransientFailure(statusCode, isNetworkError)
+    statusCode = tonumber(statusCode) or 0
+    if isNetworkError or statusCode == 0 then return true end
+    if statusCode == 408 or statusCode == 425 or statusCode == 429 then return true end
+    return statusCode >= 500 and statusCode <= 599
 end
 
-CardBuilder.getCardOracleText = function(cardFace)
-    local pt = ""
-    if cardFace.power then
-        pt = '\n[b]' .. cardFace.power .. '/' .. cardFace.toughness .. '[/b]'
-    elseif cardFace.loyalty then
-        pt = '\n[b]' .. tostring(cardFace.loyalty) .. '[/b]'
-    end
-    return (cardFace.oracle_text or "") .. pt
+function ScryfallAPI.getRetryAfter(request)
+    if not request or not request.getResponseHeader then return nil end
+
+    local ok, value = pcall(function()
+        return request.getResponseHeader("Retry-After")
+    end)
+
+    if not ok then return nil end
+    local seconds = tonumber(value)
+    if seconds and seconds >= 0 then return seconds end
+    return nil
 end
 
-CardBuilder.createCardData = function(card, cardIndex)
-    if not card or not card.name then
-        return nil
+function ScryfallAPI.describeFailure(request, fallback)
+    local code = tonumber(request and request.response_code) or 0
+    local detail = nil
+
+    if request and request.text and request.text ~= "" then
+        local decoded = safeDecode(request.text)
+        if decoded and decoded.details then detail = decoded.details end
     end
 
-    local imageQuality = config.imageQuality
-    local cacheBuster = (card.image_status ~= 'highres_scan') and ('?' .. os.date("%Y%m%d")) or ""
-
-    local cardName, cardOracle, faceURL, dfcBackURL, dfcBackName, dfcBackDesc
-
-    if card.card_faces then
-        if card.image_uris then
-            -- Flip / adventure / split — single image, multiple faces
-            cardName = CardBuilder.formattedName(card.card_faces[1])
-            cardOracle = ""
-            for i, face in ipairs(card.card_faces) do
-                cardOracle = cardOracle .. CardBuilder.formattedName(face) .. '\n' .. CardBuilder.getCardOracleText(face)
-                if i < #card.card_faces then cardOracle = cardOracle .. '\n' end
-            end
-            faceURL = card.image_uris.normal:gsub('%?.*', ''):gsub('normal', imageQuality) .. cacheBuster
-        else
-            -- True double-faced (transform / modal DFC) — two separate images.
-            -- Back face URL/name/desc stored in Memo for the Deck Box T button.
-            local face = card.card_faces[1]
-            local back = card.card_faces[2]
-            cardName    = CardBuilder.formattedName(face, 'DFC')
-            cardOracle  = CardBuilder.getCardOracleText(face)
-            faceURL     = face.image_uris.normal:gsub('%?.*', ''):gsub('normal', imageQuality) .. cacheBuster
-            dfcBackURL  = back.image_uris.normal:gsub('%?.*', ''):gsub('normal', imageQuality) .. cacheBuster
-            dfcBackName = CardBuilder.formattedName(back, 'DFC')
-            dfcBackDesc = CardBuilder.getCardOracleText(back)
-        end
-    else
-        -- Normal single-faced card
-        cardName   = CardBuilder.formattedName(card)
-        cardOracle = CardBuilder.getCardOracleText(card)
-        faceURL    = card.image_uris.normal:gsub('%?.*', ''):gsub('normal', imageQuality) .. cacheBuster
+    if not detail or detail == "" then
+        detail = request and request.error or fallback or "Unknown request failure"
     end
-
-    -- Memo format matches Booster Boxes exactly:
-    --   Normal:  oracle_id
-    --   DFC:     oracle_id|BFACE=url|BNAME=backName|BDESC=backOracleText
-    local memo = dfcBackURL
-        and ((card.oracle_id or "")
-            .. "|BFACE=" .. dfcBackURL
-            .. "|BNAME=" .. dfcBackName
-            .. "|BDESC=" .. dfcBackDesc)
-        or  (card.oracle_id or "")
 
     return {
-        Transform   = { posX=0, posY=0, posZ=0, rotX=0, rotY=0, rotZ=0, scaleX=1, scaleY=1, scaleZ=1 },
-        Name        = "Card",
-        Nickname    = cardName,
-        Description = cardOracle,
-        Memo        = memo,
-        CardID      = cardIndex * 100,
-        CustomDeck  = {
-            [cardIndex] = {
-                FaceURL = faceURL, BackURL = config.backURL,
-                NumWidth = 1, NumHeight = 1,
-                Type = 0, BackIsHidden = true, UniqueBack = false,
-            }
-        }
+        code = code,
+        message = tostring(detail),
+        transient = ScryfallAPI.isTransientFailure(code, request and request.is_error),
     }
 end
 
+function ScryfallAPI.requestCollection(identifiers, tag, isRelevant, callback)
+    if type(identifiers) ~= "table" or #identifiers == 0 then
+        callback(nil, nil, { code = 0, message = "No Scryfall identifiers were supplied.", transient = false })
+        return
+    end
+
+    if #identifiers > CONFIG.scryfall.batchSize or #identifiers > 75 then
+        callback(nil, nil, {
+            code = 0,
+            message = "A Scryfall collection request exceeded the 75-card limit.",
+            transient = false,
+        })
+        return
+    end
+
+    local body = safeEncode({ identifiers = identifiers })
+    if not body then
+        callback(nil, nil, { code = 0, message = "Could not encode Scryfall request JSON.", transient = false })
+        return
+    end
+
+    local function deliver(foundCards, notFound, failure)
+        local ok, err = pcall(callback, foundCards, notFound, failure)
+        if not ok then
+            logMessage("error", "Scryfall result callback failed: " .. tostring(err))
+        end
+    end
+
+    local function performAttempt(attempt)
+        if isRelevant and not isRelevant() then return end
+
+        RequestScheduler:enqueue(
+            tag,
+            "Scryfall collection attempt " .. tostring(attempt),
+            function(done)
+                if isRelevant and not isRelevant() then
+                    done()
+                    return
+                end
+
+                local settled = false
+                local requestHandle = nil
+
+                local function finishAttempt(request, forcedFailure)
+                    if settled then return end
+                    settled = true
+                    done()
+
+                    if isRelevant and not isRelevant() then return end
+
+                    local responseCode = tonumber(request and request.response_code) or 0
+                    local networkError = request and request.is_error
+
+                    if not forcedFailure and not networkError and responseCode == 200 then
+                        local parsed = safeDecode(request.text or "")
+                        if parsed and type(parsed.data) == "table" then
+                            deliver(parsed.data or {}, parsed.not_found or {}, nil)
+                            return
+                        end
+
+                        forcedFailure = {
+                            code = 200,
+                            message = "Scryfall returned invalid JSON.",
+                            transient = true,
+                        }
+                    end
+
+                    local failure = forcedFailure or ScryfallAPI.describeFailure(request)
+                    if failure.transient and attempt < CONFIG.scryfall.maxAttempts then
+                        local retryAfter = ScryfallAPI.getRetryAfter(request)
+                        local exponential = CONFIG.scryfall.retryBaseSeconds * (2 ^ (attempt - 1))
+                        local delay = retryAfter or clamp(
+                            exponential + (math.random() * 0.20),
+                            CONFIG.scryfall.retryBaseSeconds,
+                            CONFIG.scryfall.retryMaxSeconds
+                        )
+
+                        Wait.time(function()
+                            performAttempt(attempt + 1)
+                        end, delay)
+                        return
+                    end
+
+                    deliver(nil, nil, failure)
+                end
+
+                local ok, err = pcall(function()
+                    requestHandle = WebRequest.custom(
+                        CONFIG.scryfall.collectionURL,
+                        "POST",
+                        true,
+                        body,
+                        ScryfallAPI.makeHeaders(),
+                        function(request)
+                            finishAttempt(request, nil)
+                        end
+                    )
+                end)
+
+                if not ok then
+                    finishAttempt(nil, {
+                        code = 0,
+                        message = "WebRequest.custom failed: " .. tostring(err),
+                        transient = true,
+                    })
+                    return
+                end
+
+                Wait.time(function()
+                    if settled then return end
+
+                    if requestHandle and requestHandle.dispose then
+                        pcall(function() requestHandle.dispose() end)
+                    end
+
+                    finishAttempt(requestHandle, {
+                        code = 0,
+                        message = "Scryfall request timed out after " ..
+                            tostring(CONFIG.scryfall.requestTimeoutSeconds) .. " seconds.",
+                        transient = true,
+                    })
+                end, CONFIG.scryfall.requestTimeoutSeconds)
+            end,
+            function(err)
+                if isRelevant and not isRelevant() then return end
+                deliver(nil, nil, {
+                    code = 0,
+                    message = "Request scheduler failure: " .. tostring(err),
+                    transient = false,
+                })
+            end
+        )
+    end
+
+    performAttempt(1)
+end
 
 -- ============================================================
 --  Deck List Parser
---  Supports: simple, .dec, Arena, MTGO formats
---  Sections: Sideboard, Commander, Companion, Maybeboard
+--  Supports simple, Arena, .dec, MTGO-style, and sectioned lists.
 -- ============================================================
 
 local DeckParser = {}
 
--- Normalize a card name for matching (lowercase, front face only for DFC)
-DeckParser.normalizeName = function(name)
-    local frontName = name:match("^(.-)%s*//%s*") or name
+function DeckParser.normalizeName(name)
+    local value = trim(name)
+    local frontName = value:match("^(.-)%s*//%s*") or value
     return trim(frontName):lower()
 end
 
--- Parse a single card line into {name, set, collector_number, count}
-DeckParser.parseCardLine = function(line)
-    line = trim(line)
-    if line == "" then return nil end
+function DeckParser.sectionFromText(value)
+    local text = trim(value):lower():gsub(":%s*$", "")
 
-    local count, set, collectorNum, name
-
-    -- Format 1: Arena — "4 Lightning Bolt (M10) 146"
-    count, name, set, collectorNum = line:match("^(%d+)x?%s+(.+)%s+%((%w+)%)%s+(%d+[a-z]*)$")
-    if count and name then
-        return { name = trim(name), set = safeUpper(set), collector_number = collectorNum, count = tonumber(count) }
+    if text == "deck" or text == "main" or text == "mainboard" or
+       text == "main deck" or text == "maindeck" then
+        return "main"
     end
 
-    -- Format 1b: Arena without collector number — "4 Lightning Bolt (M10)"
-    count, name, set = line:match("^(%d+)x?%s+(.+)%s+%((%w+)%)$")
-    if count and name then
-        return { name = trim(name), set = safeUpper(set), collector_number = nil, count = tonumber(count) }
+    if text == "sideboard" or text == "side board" or text == "sb" then
+        return "sideboard"
     end
 
-    -- Format 2: .dec — "4 [M10] Lightning Bolt"
-    count, set, name = line:match("^(%d+)x?%s+%[(%w+)%]%s+(.+)$")
-    if count and name then
-        return { name = trim(name), set = safeUpper(set), collector_number = nil, count = tonumber(count) }
+    if text == "commander" or text == "commanders" then
+        return "commander"
     end
 
-    -- Format 3: SB: prefix — "SB: 4 Lightning Bolt"
-    -- Returns the entry with a special _sideboard flag
-    local sbLine = line:match("^[Ss][Bb]:%s*(.+)$")
-    if sbLine then
-        local entry = DeckParser.parseCardLine(sbLine)
-        if entry then
-            entry._sideboard = true
-            return entry
-        end
+    if text == "companion" or text == "companions" then
+        return "companion"
     end
 
-    -- Format 4: Simple — "4 Lightning Bolt" or "4x Lightning Bolt"
-    count, name = line:match("^(%d+)x?%s+(.+)$")
-    if count and name then
-        return { name = trim(name), set = nil, collector_number = nil, count = tonumber(count) }
-    end
-
-    -- Format 5: Name only — "Lightning Bolt" (count defaults to 1)
-    -- Only if line doesn't look like a section header
-    if not line:match("^[Ss]ideboard") and not line:match("^[Cc]ommander")
-       and not line:match("^[Cc]ompanion") and not line:match("^[Mm]aybe") then
-        return { name = trim(line), set = nil, collector_number = nil, count = 1 }
+    if text == "maybeboard" or text == "maybe board" or text == "maybe" then
+        return "maybeboard"
     end
 
     return nil
 end
 
--- Parse a full deck list text into sections
--- Returns { main = {entries}, sideboard = {entries}, commander = {entries}, companion = {entries} }
-DeckParser.parse = function(text)
-    local sections = {
-        main = {},
-        sideboard = {},
-        commander = {},
-        companion = {},
+function DeckParser.stripLineDecorations(line)
+    line = tostring(line or ""):gsub("^\239\187\191", "")
+    line = trim(line)
+
+    -- Arena may append a foil marker.
+    line = line:gsub("%s+%*F%*%s*$", "")
+
+    -- Allow Markdown-style bullets without treating comment prefixes as cards.
+    line = line:gsub("^[•]%s*", "")
+    line = line:gsub("^%-%s+", "")
+    line = line:gsub("^%*%s+", "")
+
+    return trim(line)
+end
+
+function DeckParser.looksLikeMetadata(line)
+    local lower = trim(line):lower()
+    if lower:match("^https?://") then return true end
+    if lower:match("^format%s*:") then return true end
+    if lower:match("^source%s*:") then return true end
+    if lower:match("^author%s*:") then return true end
+    if lower:match("^created%s*:") then return true end
+    if lower:match("^updated%s*:") then return true end
+    return false
+end
+
+function DeckParser.parseCardLine(rawLine, allowSideboardPrefix)
+    local line = DeckParser.stripLineDecorations(rawLine)
+    if line == "" then return nil, "empty" end
+
+    if allowSideboardPrefix ~= false then
+        local sideboardBody = line:match("^[Ss][Bb]:%s*(.+)$")
+        if sideboardBody then
+            local entry, reason = DeckParser.parseCardLine(sideboardBody, false)
+            if entry then entry.forcedSection = "sideboard" end
+            return entry, reason
+        end
+    end
+
+    local count, name, setCode, collectorNumber
+
+    -- Arena: 4 Lightning Bolt (M10) 146
+    count, name, setCode, collectorNumber = line:match(
+        "^(%d+)x?%s+(.+)%s+%(([%w_%-]+)%)%s+(%S+)$"
+    )
+    if count and name then
+        return {
+            name = trim(name),
+            set = safeUpper(setCode),
+            collector_number = tostring(collectorNumber),
+            count = tonumber(count),
+        }
+    end
+
+    -- Arena without collector number: 4 Lightning Bolt (M10)
+    count, name, setCode = line:match("^(%d+)x?%s+(.+)%s+%(([%w_%-]+)%)$")
+    if count and name then
+        return {
+            name = trim(name),
+            set = safeUpper(setCode),
+            collector_number = nil,
+            count = tonumber(count),
+        }
+    end
+
+    -- .dec: 4 [M10] Lightning Bolt
+    count, setCode, name = line:match("^(%d+)x?%s+%[([%w_%-]+)%]%s+(.+)$")
+    if count and name then
+        return {
+            name = trim(name),
+            set = safeUpper(setCode),
+            collector_number = nil,
+            count = tonumber(count),
+        }
+    end
+
+    -- Simple / MTGO: 4 Lightning Bolt or 4x Lightning Bolt
+    count, name = line:match("^(%d+)x?%s+(.+)$")
+    if count and name then
+        return {
+            name = trim(name),
+            set = nil,
+            collector_number = nil,
+            count = tonumber(count),
+        }
+    end
+
+    -- Name only; one copy.
+    if not DeckParser.looksLikeMetadata(line) then
+        return {
+            name = trim(line),
+            set = nil,
+            collector_number = nil,
+            count = 1,
+        }
+    end
+
+    return nil, "metadata"
+end
+
+function DeckParser.parse(text)
+    local normalized = normalizeNewlines(text)
+    local result = {
+        sections = {
+            main = {},
+            sideboard = {},
+            commander = {},
+            companion = {},
+            maybeboard = {},
+        },
+        warnings = {},
+        errors = {},
+        ignoredLines = {},
+        skippedMaybeboardCards = 0,
+        deckLabel = nil,
+        lineCount = 0,
     }
+
     local currentSection = "main"
     local hasMainCards = false
 
-    for line in (text or ""):gmatch("[^\r\n]+") do
-        line = trim(line)
+    for rawLine in (normalized .. "\n"):gmatch("(.-)\n") do
+        result.lineCount = result.lineCount + 1
+
+        if result.lineCount > CONFIG.importer.maxInputLines then
+            table.insert(
+                result.errors,
+                "The deck list exceeds the maximum of " .. tostring(CONFIG.importer.maxInputLines) .. " lines."
+            )
+            break
+        end
+
+        local line = DeckParser.stripLineDecorations(rawLine)
 
         if line == "" then
-            -- Blank line: in Arena format, first blank after main cards = sideboard
-            if hasMainCards and currentSection == "main" then
+            if CONFIG.importer.blankLineStartsSideboard and hasMainCards and currentSection == "main" then
                 currentSection = "sideboard"
             end
-        elseif line:match("^//") then
-            -- Comment line — check for section markers
-            local marker = line:match("^//%s*(.+)$")
-            if marker then
-                local markerLower = marker:lower()
-                if markerLower:match("sideboard") then
-                    currentSection = "sideboard"
-                elseif markerLower:match("commander") then
-                    currentSection = "commander"
-                elseif markerLower:match("companion") then
-                    currentSection = "companion"
-                elseif markerLower:match("maybe") then
-                    currentSection = "maybeboard"
-                end
-            end
-            -- Skip comment lines (don't parse as cards)
-        elseif line:lower():match("^sideboard") then
-            currentSection = "sideboard"
-        elseif line:lower():match("^commander") then
-            currentSection = "commander"
-        elseif line:lower():match("^companion") then
-            currentSection = "companion"
-        elseif line:lower():match("^maybeboard") or line:lower():match("^maybe") then
-            currentSection = "maybeboard"
-        elseif line:lower():match("^deck$") or line:lower():match("^mainboard") or line:lower():match("^main deck") then
-            currentSection = "main"
         else
-            local entry = DeckParser.parseCardLine(line)
-            if entry then
-                -- SB: prefix overrides current section
-                local targetSection = entry._sideboard and "sideboard" or currentSection
-                entry._sideboard = nil
+            local commentBody = line:match("^//%s*(.*)$") or
+                                line:match("^#%s*(.*)$") or
+                                line:match("^;%s*(.*)$") or
+                                line:match("^%-%-%s*(.*)$")
 
-                -- Skip maybeboard cards (don't import them)
-                if targetSection ~= "maybeboard" then
-                    if sections[targetSection] then
-                        table.insert(sections[targetSection], entry)
+            if commentBody ~= nil then
+                local commentSection = DeckParser.sectionFromText(commentBody)
+                if commentSection then currentSection = commentSection end
+            else
+                local explicitSection = DeckParser.sectionFromText(line)
+                if explicitSection then
+                    currentSection = explicitSection
+                else
+                    local label = line:match("^[Dd]eck%s+[Nn]ame%s*:%s*(.+)$") or
+                                  line:match("^[Nn]ame%s*:%s*(.+)$")
+
+                    if label and trim(label) ~= "" then
+                        result.deckLabel = trim(label)
+                    elseif DeckParser.looksLikeMetadata(line) then
+                        table.insert(result.ignoredLines, {
+                            line = result.lineCount,
+                            text = line,
+                            reason = "metadata",
+                        })
                     else
-                        table.insert(sections.main, entry)
-                    end
-                end
+                        local entry, reason = DeckParser.parseCardLine(line, true)
 
-                if targetSection == "main" and not hasMainCards then
-                    hasMainCards = true
+                        if entry then
+                            local targetSection = entry.forcedSection or currentSection
+                            entry.forcedSection = nil
+                            entry.sourceLine = result.lineCount
+
+                            if not entry.name or trim(entry.name) == "" then
+                                table.insert(result.warnings, "Line " .. result.lineCount .. " had an empty card name.")
+                            elseif not entry.count or entry.count < 1 or entry.count ~= math.floor(entry.count) then
+                                table.insert(result.warnings, "Line " .. result.lineCount .. " had an invalid card count.")
+                            elseif entry.count > CONFIG.importer.maxCopiesPerEntry then
+                                table.insert(
+                                    result.errors,
+                                    "Line " .. result.lineCount .. " requests " .. tostring(entry.count) ..
+                                    " copies of " .. entry.name .. ", exceeding the per-entry limit of " ..
+                                    tostring(CONFIG.importer.maxCopiesPerEntry) .. "."
+                                )
+                            elseif result.sections[targetSection] then
+                                table.insert(result.sections[targetSection], entry)
+
+                                if targetSection == "main" then hasMainCards = true end
+                                if targetSection == "maybeboard" then
+                                    result.skippedMaybeboardCards = result.skippedMaybeboardCards + entry.count
+                                end
+                            else
+                                table.insert(result.sections.main, entry)
+                                hasMainCards = true
+                            end
+                        elseif reason ~= "metadata" then
+                            table.insert(result.warnings, "Could not parse line " .. result.lineCount .. ": " .. line)
+                        end
+                    end
                 end
             end
         end
     end
 
-    return sections
+    return result
 end
 
-
 -- ============================================================
---  Scryfall Collection Fetcher
---  Batches card lookups via /cards/collection (75 per request)
+--  Scryfall Identifier and Batch Resolver
 -- ============================================================
 
 local ScryfallFetcher = {}
 
--- Build a Scryfall identifier object from a parsed entry
-ScryfallFetcher.buildIdentifier = function(entry)
+function ScryfallFetcher.buildIdentifier(entry)
     if entry.set and entry.collector_number then
-        return { set = string.lower(entry.set), collector_number = tostring(entry.collector_number) }
+        return {
+            set = string.lower(entry.set),
+            collector_number = tostring(entry.collector_number),
+        }
     elseif entry.set then
-        return { name = entry.name, set = string.lower(entry.set) }
-    else
-        return { name = entry.name }
+        return {
+            name = entry.name,
+            set = string.lower(entry.set),
+        }
     end
+
+    return { name = entry.name }
 end
 
--- Build a lookup key from an entry for matching against Scryfall responses
-ScryfallFetcher.entryKey = function(entry)
+function ScryfallFetcher.entryKey(entry)
     if entry.set and entry.collector_number then
         return string.lower(entry.set) .. ":" .. tostring(entry.collector_number)
     elseif entry.set then
         return DeckParser.normalizeName(entry.name) .. "@" .. string.lower(entry.set)
-    else
-        return DeckParser.normalizeName(entry.name)
     end
+
+    return DeckParser.normalizeName(entry.name)
 end
 
--- Build a lookup key from a Scryfall card response
-ScryfallFetcher.cardKey = function(card)
-    -- Try set+collector_number first (most specific)
-    local setCode = string.lower(card.set or "")
-    local collNum = tostring(card.collector_number or "")
-    return setCode .. ":" .. collNum
+function ScryfallFetcher.cardSetCollectorKey(card)
+    return string.lower(card.set or "") .. ":" .. tostring(card.collector_number or "")
 end
 
-ScryfallFetcher.cardNameKey = function(card)
-    local name = card.name or ""
-    local setCode = string.lower(card.set or "")
-    return DeckParser.normalizeName(name) .. "@" .. setCode
+function ScryfallFetcher.cardNameSetKey(card)
+    return DeckParser.normalizeName(card.name or "") .. "@" .. string.lower(card.set or "")
 end
 
-ScryfallFetcher.cardSimpleKey = function(card)
+function ScryfallFetcher.cardNameKey(card)
     return DeckParser.normalizeName(card.name or "")
 end
 
--- Deduplicate entries: group by unique card identity, sum counts
--- Returns { uniqueEntries = {}, countMap = {} }
-ScryfallFetcher.deduplicateEntries = function(entries)
-    local uniqueMap = {}    -- key -> entry
-    local countMap = {}     -- key -> total count
-    local orderKeys = {}    -- preserve insertion order
+function ScryfallFetcher.deduplicateEntries(entries)
+    local uniqueMap = {}
+    local countMap = {}
+    local order = {}
 
-    for _, entry in ipairs(entries) do
+    for _, entry in ipairs(entries or {}) do
         local key = ScryfallFetcher.entryKey(entry)
         if uniqueMap[key] then
             countMap[key] = countMap[key] + entry.count
         else
             uniqueMap[key] = entry
             countMap[key] = entry.count
-            table.insert(orderKeys, key)
+            table.insert(order, key)
         end
     end
 
     local uniqueEntries = {}
-    for _, key in ipairs(orderKeys) do
+    for _, key in ipairs(order) do
         table.insert(uniqueEntries, uniqueMap[key])
     end
 
     return uniqueEntries, countMap
 end
 
--- Fetch a batch of cards from the collection API
--- identifiers: array of Scryfall identifier objects
--- callback: function(foundCards, notFoundIdentifiers)
-ScryfallFetcher.fetchBatch = function(identifiers, callback)
-    local body = JSON.encode({ identifiers = identifiers })
+function ScryfallFetcher.matchCard(entry, bySetCollector, byNameSet, byName)
+    if entry.set and entry.collector_number then
+        return bySetCollector[ScryfallFetcher.entryKey(entry)]
+    elseif entry.set then
+        return byNameSet[ScryfallFetcher.entryKey(entry)]
+    end
 
-    WebRequest.custom(config.apiCollectionURL, 'POST', true, body, makeHeaders(), function(request)
-        if request.response_code ~= 200 then
-            callback({}, identifiers)
-            return
-        end
-
-        local parsed = safeDecode(request.text or "")
-        if not parsed then
-            callback({}, identifiers)
-            return
-        end
-
-        callback(parsed.data or {}, parsed.not_found or {})
-    end)
+    return byName[ScryfallFetcher.entryKey(entry)]
 end
 
--- Fetch all entries for a section in batches
--- entries: parsed card entries (already deduplicated)
--- callback: function(cardMap) where cardMap is key -> scryfallCard
-ScryfallFetcher.fetchAll = function(entries, playerColor, sectionName, callback)
+function ScryfallFetcher.fetchAll(entries, tag, isRelevant, onBatchProgress, callback)
     if #entries == 0 then
-        callback({})
+        callback({}, {}, nil)
         return
     end
 
-    local cardMap = {}      -- entryKey -> scryfall card object
-    local notFoundNames = {}
-
-    -- Build identifiers and batch them
-    local allIdentifiers = {}
-    local identifierToKey = {}
-
-    for _, entry in ipairs(entries) do
-        local identifier = ScryfallFetcher.buildIdentifier(entry)
-        table.insert(allIdentifiers, identifier)
-        -- Store both possible keys for matching later
-        identifierToKey[#allIdentifiers] = ScryfallFetcher.entryKey(entry)
-    end
-
-    -- Split into batches of config.batchSize
     local batches = {}
-    local batchKeys = {}
-    for i = 1, #allIdentifiers, config.batchSize do
-        local batch = {}
-        local keys = {}
-        for j = i, math.min(i + config.batchSize - 1, #allIdentifiers) do
-            table.insert(batch, allIdentifiers[j])
-            table.insert(keys, identifierToKey[j])
+    local batchSize = math.min(CONFIG.scryfall.batchSize, 75)
+
+    for startIndex = 1, #entries, batchSize do
+        local batchEntries = {}
+        local identifiers = {}
+
+        for index = startIndex, math.min(startIndex + batchSize - 1, #entries) do
+            table.insert(batchEntries, entries[index])
+            table.insert(identifiers, ScryfallFetcher.buildIdentifier(entries[index]))
         end
-        table.insert(batches, batch)
-        table.insert(batchKeys, keys)
+
+        table.insert(batches, {
+            entries = batchEntries,
+            identifiers = identifiers,
+        })
     end
 
-    local batchesCompleted = 0
-    local totalBatches = #batches
+    local cardMap = {}
+    local missingEntries = {}
 
     local function processBatch(batchIndex)
-        if batchIndex > totalBatches then
-            -- All batches done
-            if #notFoundNames > 0 then
-                local notFoundStr = table.concat(notFoundNames, ", ")
-                if #notFoundStr > 200 then
-                    notFoundStr = notFoundStr:sub(1, 197) .. "..."
-                end
-                broadcastToColor(sectionName .. ": Cards not found: " .. notFoundStr, playerColor, {1, 0.6, 0.2})
-            end
-            callback(cardMap)
+        if isRelevant and not isRelevant() then return end
+
+        if batchIndex > #batches then
+            callback(cardMap, missingEntries, nil)
             return
         end
 
-        local currentBatch = batches[batchIndex]
-        local currentKeys = batchKeys[batchIndex]
+        local batch = batches[batchIndex]
 
-        if totalBatches > 1 then
-            broadcastToColor(sectionName .. ": Fetching batch " .. batchIndex .. "/" .. totalBatches .. "...", playerColor, {1, 1, 0.4})
-        end
+        ScryfallAPI.requestCollection(
+            batch.identifiers,
+            tag,
+            isRelevant,
+            function(foundCards, _, failure)
+                if isRelevant and not isRelevant() then return end
 
-        ScryfallFetcher.fetchBatch(currentBatch, function(foundCards, notFound)
-            -- Build lookup tables from found cards
-            local bySetNum = {}     -- "set:num" -> card
-            local byNameSet = {}    -- "name@set" -> card
-            local byName = {}       -- "name" -> card
+                if failure then
+                    callback(nil, nil, failure)
+                    return
+                end
 
-            for _, card in ipairs(foundCards) do
-                bySetNum[ScryfallFetcher.cardKey(card)] = card
-                byNameSet[ScryfallFetcher.cardNameKey(card)] = card
-                byName[ScryfallFetcher.cardSimpleKey(card)] = card
-            end
+                local bySetCollector = {}
+                local byNameSet = {}
+                local byName = {}
 
-            -- Match fetched cards to our entries
-            for idx, key in ipairs(currentKeys) do
-                if not cardMap[key] then
-                    -- Try matching by the entry's key format
-                    local entry = entries[((batchIndex - 1) * config.batchSize) + idx]
-                    if entry then
-                        local matched = nil
-                        if entry.set and entry.collector_number then
-                            matched = bySetNum[key]
-                        end
-                        if not matched and entry.set then
-                            matched = byNameSet[DeckParser.normalizeName(entry.name) .. "@" .. string.lower(entry.set)]
-                        end
-                        if not matched then
-                            matched = byName[DeckParser.normalizeName(entry.name)]
-                        end
+                for _, card in ipairs(foundCards or {}) do
+                    bySetCollector[ScryfallFetcher.cardSetCollectorKey(card)] = card
+                    byNameSet[ScryfallFetcher.cardNameSetKey(card)] = card
+                    byName[ScryfallFetcher.cardNameKey(card)] = card
+                end
 
-                        if matched then
-                            cardMap[key] = matched
-                        end
+                for _, entry in ipairs(batch.entries) do
+                    local key = ScryfallFetcher.entryKey(entry)
+                    local matched = ScryfallFetcher.matchCard(entry, bySetCollector, byNameSet, byName)
+
+                    if matched then
+                        cardMap[key] = matched
+                    else
+                        table.insert(missingEntries, entry)
                     end
                 end
-            end
 
-            -- Track not-found cards
-            for _, nf in ipairs(notFound) do
-                table.insert(notFoundNames, nf.name or nf.collector_number or "unknown")
-            end
+                if onBatchProgress then
+                    onBatchProgress(batchIndex, #batches)
+                end
 
-            batchesCompleted = batchesCompleted + 1
-
-            -- Schedule next batch with delay for rate limiting
-            Wait.time(function()
                 processBatch(batchIndex + 1)
-            end, config.requestSpacingSeconds)
-        end)
+            end
+        )
     end
 
     processBatch(1)
 end
 
+-- ============================================================
+--  Card Data Builder
+--  Maintains legacy DFC memo compatibility.
+-- ============================================================
+
+local CardBuilder = {}
+
+function CardBuilder.chooseImageURI(imageURIs)
+    if type(imageURIs) ~= "table" then return nil end
+
+    return imageURIs[CONFIG.card.imageQuality]
+        or imageURIs.large
+        or imageURIs.normal
+        or imageURIs.small
+        or imageURIs.png
+end
+
+function CardBuilder.addCacheBuster(url, card)
+    if not url then return nil end
+    if not CONFIG.card.cacheBustLowResolution then return url end
+    if card and card.image_status == "highres_scan" then return url end
+
+    local separator = url:find("?", 1, true) and "&" or "?"
+    return url .. separator .. "tts_cache=" .. os.date("%Y%m%d")
+end
+
+function CardBuilder.formattedName(face, typeSuffix, fallbackCMC)
+    face = face or {}
+
+    local cmc = face.cmc
+    if cmc == nil then cmc = fallbackCMC end
+    if cmc == nil then cmc = 0 end
+
+    local name = cleanText(face.name or ""):gsub('"', "")
+    local typeLine = cleanText(face.type_line or "")
+    local suffix = typeSuffix and (" " .. tostring(typeSuffix)) or ""
+
+    return string.format("%s\n%s CMC %s%s", name, typeLine, tostring(cmc), suffix):gsub("%s+$", "")
+end
+
+function CardBuilder.getCardOracleText(face)
+    face = face or {}
+    local output = cleanText(face.oracle_text or "")
+
+    if face.power ~= nil or face.toughness ~= nil then
+        output = output .. "\n[b]" .. tostring(face.power or "?") .. "/" ..
+            tostring(face.toughness or "?") .. "[/b]"
+    elseif face.loyalty ~= nil then
+        output = output .. "\n[b]" .. tostring(face.loyalty) .. "[/b]"
+    elseif face.defense ~= nil then
+        output = output .. "\n[b]Defense " .. tostring(face.defense) .. "[/b]"
+    end
+
+    return output
+end
+
+function CardBuilder.memoSafe(value)
+    -- The downstream Deck Box parser uses pipe-delimited fields.
+    return cleanText(value or ""):gsub("|", "¦")
+end
+
+function CardBuilder.createCardData(card, deckID)
+    if type(card) ~= "table" or not card.name then
+        return nil, "Scryfall returned incomplete card data."
+    end
+
+    local cardName = nil
+    local cardOracle = nil
+    local faceURL = nil
+    local backFaceURL = nil
+    local backFaceName = nil
+    local backFaceDescription = nil
+
+    if type(card.card_faces) == "table" and #card.card_faces > 0 then
+        if card.image_uris then
+            -- Split, adventure, flip, aftermath, and similar single-image layouts.
+            cardName = CardBuilder.formattedName(card.card_faces[1], nil, card.cmc)
+
+            local descriptions = {}
+            for _, face in ipairs(card.card_faces) do
+                table.insert(
+                    descriptions,
+                    CardBuilder.formattedName(face, nil, card.cmc) .. "\n" .. CardBuilder.getCardOracleText(face)
+                )
+            end
+            cardOracle = table.concat(descriptions, "\n")
+
+            faceURL = CardBuilder.chooseImageURI(card.image_uris)
+        elseif #card.card_faces >= 2 then
+            -- Transform, modal DFC, meld result, reversible, and true two-image layouts.
+            local front = card.card_faces[1]
+            local back = card.card_faces[2]
+
+            cardName = CardBuilder.formattedName(front, "DFC", card.cmc)
+            cardOracle = CardBuilder.getCardOracleText(front)
+            faceURL = CardBuilder.chooseImageURI(front.image_uris)
+            backFaceURL = CardBuilder.chooseImageURI(back.image_uris)
+            backFaceName = CardBuilder.formattedName(back, "DFC", card.cmc)
+            backFaceDescription = CardBuilder.getCardOracleText(back)
+        else
+            return nil, "Card had faces but no usable image data: " .. tostring(card.name)
+        end
+    else
+        cardName = CardBuilder.formattedName(card, nil, card.cmc)
+        cardOracle = CardBuilder.getCardOracleText(card)
+        faceURL = CardBuilder.chooseImageURI(card.image_uris)
+    end
+
+    faceURL = CardBuilder.addCacheBuster(faceURL, card)
+    backFaceURL = CardBuilder.addCacheBuster(backFaceURL, card)
+
+    if not faceURL or faceURL == "" then
+        return nil, "No usable front image was available for " .. tostring(card.name)
+    end
+
+    if backFaceName and (not backFaceURL or backFaceURL == "") then
+        return nil, "No usable back image was available for " .. tostring(card.name)
+    end
+
+    local identity = tostring(card.oracle_id or card.id or "")
+    local memo = identity
+
+    if backFaceURL then
+        memo = identity
+            .. "|BFACE=" .. CardBuilder.memoSafe(backFaceURL)
+            .. "|BNAME=" .. CardBuilder.memoSafe(backFaceName)
+            .. "|BDESC=" .. CardBuilder.memoSafe(backFaceDescription)
+    end
+
+    local customDeckDefinition = {
+        FaceURL = faceURL,
+        BackURL = CONFIG.card.backURL,
+        NumWidth = 1,
+        NumHeight = 1,
+        Type = 0,
+        BackIsHidden = true,
+        UniqueBack = false,
+    }
+
+    return {
+        Transform = {
+            posX = 0, posY = 0, posZ = 0,
+            rotX = 0, rotY = 0, rotZ = 0,
+            scaleX = 1, scaleY = 1, scaleZ = 1,
+        },
+        Name = "Card",
+        Nickname = cardName,
+        Description = cardOracle,
+        Memo = memo,
+        CardID = deckID * 100,
+        CustomDeck = {
+            [deckID] = customDeckDefinition,
+        },
+    }, nil
+end
 
 -- ============================================================
---  Deck Spawner
---  Builds TTS Deck objects and spawns them near the player
+--  TTS Deck Builder and Spawner
 -- ============================================================
 
 local DeckSpawner = {}
 
--- Build a TTS Deck from resolved card data
--- entries: original parsed entries (with counts)
--- cardMap: entryKey -> scryfall card object
--- deckName: display name for the deck
--- Returns a TTS-ready object data table, or nil if no cards
-DeckSpawner.buildDeck = function(entries, countMap, cardMap, deckName)
+function DeckSpawner.buildDeck(entries, countMap, cardMap, deckName)
     local deck = {
-        Transform = { posX=0, posY=0, posZ=0, rotX=0, rotY=180, rotZ=0, scaleX=1, scaleY=1, scaleZ=1 },
+        Transform = {
+            posX = 0, posY = 0, posZ = 0,
+            rotX = 0, rotY = 180, rotZ = 0,
+            scaleX = 1, scaleY = 1, scaleZ = 1,
+        },
         Name = "Deck",
         Nickname = deckName,
         DeckIDs = {},
@@ -611,458 +1288,1100 @@ DeckSpawner.buildDeck = function(entries, countMap, cardMap, deckName)
         ContainedObjects = {},
     }
 
-    local cardIndex = 0
+    local report = {
+        requested = 0,
+        built = 0,
+        missing = 0,
+        missingNames = {},
+        buildErrors = {},
+    }
 
-    for _, entry in ipairs(entries) do
+    local nextDeckID = 0
+
+    for _, entry in ipairs(entries or {}) do
         local key = ScryfallFetcher.entryKey(entry)
-        local scryfallCard = cardMap[key]
-        local copies = countMap[key] or entry.count or 1
+        local copies = tonumber(countMap[key]) or tonumber(entry.count) or 1
+        local card = cardMap[key]
 
-        if scryfallCard then
-            for _ = 1, copies do
-                cardIndex = cardIndex + 1
-                local cardData = CardBuilder.createCardData(scryfallCard, cardIndex)
-                if cardData then
-                    deck.ContainedObjects[cardIndex] = cardData
-                    deck.DeckIDs[cardIndex] = cardData.CardID
-                    deck.CustomDeck[cardIndex] = cardData.CustomDeck[cardIndex]
+        report.requested = report.requested + copies
+
+        if not card then
+            report.missing = report.missing + copies
+            table.insert(report.missingNames, entry.name)
+        else
+            nextDeckID = nextDeckID + 1
+            local baseCardData, buildError = CardBuilder.createCardData(card, nextDeckID)
+
+            if not baseCardData then
+                report.missing = report.missing + copies
+                table.insert(report.missingNames, entry.name)
+                table.insert(report.buildErrors, buildError or ("Could not build " .. entry.name))
+            else
+                deck.CustomDeck[nextDeckID] = deepCopy(baseCardData.CustomDeck[nextDeckID])
+
+                for _ = 1, copies do
+                    local cardData = deepCopy(baseCardData)
+                    table.insert(deck.ContainedObjects, cardData)
+                    table.insert(deck.DeckIDs, cardData.CardID)
+                    report.built = report.built + 1
                 end
             end
         end
     end
 
-    local count = #deck.ContainedObjects
-    if count == 0 then
-        return nil
-    elseif count == 1 then
-        -- TTS rejects a Deck with only 1 card — return the card directly
-        return deck.ContainedObjects[1]
-    else
-        return deck
+    if report.built == 0 then
+        return nil, report
     end
+
+    if report.built == 1 then
+        return deck.ContainedObjects[1], report
+    end
+
+    return deck, report
 end
 
--- Spawn a TTS object at a position
-DeckSpawner.spawnAt = function(objectData, position)
-    if not objectData then return end
-
-    -- Set position in the transform
-    objectData.Transform = objectData.Transform or {}
-    objectData.Transform.posX = position.x or position[1] or 0
-    objectData.Transform.posY = position.y or position[2] or 2
-    objectData.Transform.posZ = position.z or position[3] or 0
-
-    spawnObjectData({ data = objectData })
-end
-
--- Spawn all sections of a parsed deck near the player
-DeckSpawner.spawnImportedDeck = function(sections, cardMaps, countMaps, playerColor, deckLabel)
+function DeckSpawner.getSpawnAnchor(playerColor)
     local player = Player[playerColor]
     if not player then
-        broadcastToColor("Could not find player.", playerColor, {1, 0.3, 0.3})
+        return nil, nil, "Could not find player " .. tostring(playerColor) .. "."
+    end
+
+    if player.seated and player.getHandCount and player.getHandCount() > 0 then
+        local hand = player.getHandTransform(1)
+        if hand and hand.position then
+            local basePosition = vectorAdd(
+                hand.position,
+                vectorScale(hand.forward or makeVector(0, 0, 1), CONFIG.spawn.distanceForwardFromHand)
+            )
+            basePosition = vectorAdd(basePosition, makeVector(0, CONFIG.spawn.heightAboveAnchor, 0))
+            return basePosition, hand.right or makeVector(1, 0, 0), nil
+        end
+    end
+
+    if CONFIG.importer.allowPointerSpawnFallback and player.getPointerPosition then
+        local pointer = player.getPointerPosition()
+        if pointer then
+            local basePosition = vectorAdd(pointer, makeVector(0, CONFIG.spawn.heightAboveAnchor, 0))
+            return basePosition, makeVector(1, 0, 0), nil
+        end
+    end
+
+    return nil, nil, "Take a seat or point at an open area before importing."
+end
+
+function DeckSpawner.destroyObjects(objects)
+    for _, object in ipairs(objects or {}) do
+        if object then pcall(function() destroyObject(object) end) end
+    end
+end
+
+function DeckSpawner.spawnImportedDeck(job, sections, cardMaps, countMaps, playerColor, deckLabel, isRelevant, onProgress, callback)
+    local basePosition, rightDirection, anchorError = DeckSpawner.getSpawnAnchor(playerColor)
+    if not basePosition then
+        callback(nil, anchorError)
         return
     end
 
-    local hand = player.getHandTransform(1)
-    if not hand then
-        broadcastToColor("You need to take a seat for your deck to be imported.", playerColor, {1, 0.3, 0.3})
+    local spawnSpecs = {}
+    local aggregate = {
+        requested = 0,
+        built = 0,
+        missing = 0,
+        missingNames = {},
+        buildErrors = {},
+        objectCount = 0,
+        sectionReports = {},
+        spawnedObjects = {},
+    }
+
+    local sectionOffsets = {
+        main = 0,
+        sideboard = 1,
+        commander = 2,
+        companion = 3,
+    }
+
+    for _, sectionName in ipairs(FETCH_SECTION_ORDER) do
+        local entries = sections[sectionName] or {}
+        if #entries > 0 then
+            local suffix = ""
+            if sectionName ~= "main" then suffix = " - " .. SECTION_LABELS[sectionName] end
+
+            local objectData, report = DeckSpawner.buildDeck(
+                entries,
+                countMaps[sectionName] or {},
+                cardMaps[sectionName] or {},
+                deckLabel .. suffix
+            )
+
+            aggregate.sectionReports[sectionName] = report
+            aggregate.requested = aggregate.requested + report.requested
+            aggregate.built = aggregate.built + report.built
+            aggregate.missing = aggregate.missing + report.missing
+
+            for _, name in ipairs(report.missingNames) do table.insert(aggregate.missingNames, name) end
+            for _, err in ipairs(report.buildErrors) do table.insert(aggregate.buildErrors, err) end
+
+            if objectData then
+                local offset = sectionOffsets[sectionName] * CONFIG.spawn.sectionSpacing
+                local position = vectorAdd(basePosition, vectorScale(rightDirection, offset))
+
+                table.insert(spawnSpecs, {
+                    sectionName = sectionName,
+                    data = objectData,
+                    position = position,
+                })
+            end
+        end
+    end
+
+    if #spawnSpecs == 0 then
+        callback(aggregate, "No cards could be built into TTS objects.")
         return
     end
 
-    local basePos = hand.position + hand.forward * 5
-    local rightDir = hand.right or Vector(1, 0, 0)
-    local spawnY = basePos.y + 2
+    local aborted = false
 
-    local label = deckLabel or "Imported Deck"
+    local function abort(message)
+        if aborted then return end
+        aborted = true
 
-    -- Main deck
-    if #sections.main > 0 and cardMaps.main then
-        local mainDeck = DeckSpawner.buildDeck(sections.main, countMaps.main, cardMaps.main, label)
-        if mainDeck then
-            local mainPos = Vector(basePos.x, spawnY, basePos.z)
-            DeckSpawner.spawnAt(mainDeck, mainPos)
-            local mainCount = 0
-            for _, e in ipairs(sections.main) do mainCount = mainCount + e.count end
-            broadcastToColor("Main deck spawned (" .. mainCount .. " cards).", playerColor, {0.3, 1, 0.3})
+        if CONFIG.importer.cleanupPartialSpawnsOnFailure then
+            DeckSpawner.destroyObjects(aggregate.spawnedObjects)
+            aggregate.spawnedObjects = {}
+        end
+
+        callback(aggregate, message)
+    end
+
+    local function spawnNext(index)
+        if aborted then return end
+
+        if isRelevant and not isRelevant() then
+            aborted = true
+            if CONFIG.importer.cleanupPartialSpawnsOnFailure then
+                DeckSpawner.destroyObjects(aggregate.spawnedObjects)
+            end
+            return
+        end
+
+        if index > #spawnSpecs then
+            aggregate.objectCount = #aggregate.spawnedObjects
+            callback(aggregate, nil)
+            return
+        end
+
+        local spec = spawnSpecs[index]
+        if onProgress then
+            onProgress(index, #spawnSpecs, spec.sectionName)
+        end
+
+        local ok, err = pcall(function()
+            spawnObjectData({
+                data = spec.data,
+                position = spec.position,
+                callback_function = function(spawnedObject)
+                    if aborted then
+                        if spawnedObject and CONFIG.importer.cleanupPartialSpawnsOnFailure then
+                            pcall(function() destroyObject(spawnedObject) end)
+                        end
+                        return
+                    end
+
+                    if isRelevant and not isRelevant() then
+                        if spawnedObject and CONFIG.importer.cleanupPartialSpawnsOnFailure then
+                            pcall(function() destroyObject(spawnedObject) end)
+                        end
+                        return
+                    end
+
+                    table.insert(aggregate.spawnedObjects, spawnedObject)
+
+                    Wait.time(function()
+                        spawnNext(index + 1)
+                    end, CONFIG.spawn.delayBetweenObjects)
+                end,
+            })
+        end)
+
+        if not ok then
+            abort("TTS could not spawn " .. SECTION_LABELS[spec.sectionName] .. ": " .. tostring(err))
         end
     end
 
-    -- Sideboard
-    if #sections.sideboard > 0 and cardMaps.sideboard then
-        local sideDeck = DeckSpawner.buildDeck(sections.sideboard, countMaps.sideboard, cardMaps.sideboard, label .. " - Sideboard")
-        if sideDeck then
-            local sidePos = basePos + rightDir * 4
-            sidePos.y = spawnY
-            DeckSpawner.spawnAt(sideDeck, sidePos)
-            local sideCount = 0
-            for _, e in ipairs(sections.sideboard) do sideCount = sideCount + e.count end
-            broadcastToColor("Sideboard spawned (" .. sideCount .. " cards).", playerColor, {0.3, 1, 0.3})
+    spawnNext(1)
+end
+
+-- ============================================================
+--  Global XML UI Manager
+--  Owns one GUID-scoped root and safely replaces only its UI.
+-- ============================================================
+
+UIManager = {
+    host = nil,
+    guid = nil,
+    rootID = nil,
+    assetName = nil,
+    ready = false,
+    installing = false,
+    installGeneration = 0,
+    drafts = {},
+    panelOpen = {},
+    statusText = {},
+    statusColor = {},
+    busy = {},
+}
+
+function UIManager:id(color, suffix)
+    return "mtgdi_" .. self.guid .. "_" .. string.lower(color) .. "_" .. suffix
+end
+
+function UIManager:callbackName(color, suffix)
+    return "mtgdi_" .. string.lower(color) .. "_" .. suffix
+end
+
+function UIManager:stripPanelByID(xml, panelID)
+    if type(xml) ~= "string" or xml == "" then return xml or "" end
+
+    local target = 'id="' .. panelID .. '"'
+    local idPosition = xml:find(target, 1, true)
+    if not idPosition then return xml end
+
+    local panelStart = nil
+    local searchPosition = 1
+
+    while true do
+        local found = xml:find("<Panel", searchPosition, true)
+        if not found or found > idPosition then break end
+        panelStart = found
+        searchPosition = found + 6
+    end
+
+    if not panelStart then return xml end
+
+    local depth = 0
+    local cursor = panelStart
+
+    while cursor <= #xml do
+        local nextOpen = xml:find("<Panel", cursor, true)
+        local nextClose = xml:find("</Panel>", cursor, true)
+
+        if nextOpen and (not nextClose or nextOpen < nextClose) then
+            depth = depth + 1
+            cursor = nextOpen + 6
+        elseif nextClose then
+            depth = depth - 1
+            local closeEnd = nextClose + #"</Panel>" - 1
+
+            if depth == 0 then
+                return xml:sub(1, panelStart - 1) .. xml:sub(closeEnd + 1)
+            end
+
+            cursor = closeEnd + 1
+        else
+            break
         end
     end
 
-    -- Commander
-    if #sections.commander > 0 and cardMaps.commander then
-        local cmdDeck = DeckSpawner.buildDeck(sections.commander, countMaps.commander, cardMaps.commander, label .. " - Commander")
-        if cmdDeck then
-            local cmdPos = basePos + rightDir * 8
-            cmdPos.y = spawnY
-            DeckSpawner.spawnAt(cmdDeck, cmdPos)
-            broadcastToColor("Commander spawned.", playerColor, {0.3, 1, 0.3})
+    return xml
+end
+
+function UIManager:removeOwnedUI(xml)
+    local cleaned = self:stripPanelByID(xml or "", self.rootID)
+
+    -- Remove panels generated by the original v1 script after an object-script reload.
+    for _, color in ipairs(PLAYER_COLORS) do
+        cleaned = self:stripPanelByID(cleaned, "deck-import-" .. color)
+    end
+
+    return cleaned
+end
+
+function UIManager:mergeAssets(existingAssets)
+    local assets = {}
+    local replaced = false
+
+    for _, asset in ipairs(existingAssets or {}) do
+        if asset.name == self.assetName then
+            table.insert(assets, {
+                name = self.assetName,
+                url = CONFIG.ui.backgroundURL,
+            })
+            replaced = true
+        else
+            table.insert(assets, asset)
         end
     end
 
-    -- Companion
-    if #sections.companion > 0 and cardMaps.companion then
-        local compDeck = DeckSpawner.buildDeck(sections.companion, countMaps.companion, cardMaps.companion, label .. " - Companion")
-        if compDeck then
-            local compPos = basePos + rightDir * 12
-            compPos.y = spawnY
-            DeckSpawner.spawnAt(compDeck, compPos)
-            broadcastToColor("Companion spawned.", playerColor, {0.3, 1, 0.3})
+    if not replaced then
+        table.insert(assets, {
+            name = self.assetName,
+            url = CONFIG.ui.backgroundURL,
+        })
+    end
+
+    return assets
+end
+
+function UIManager:buildPlayerPanel(color)
+    local guid = self.guid
+    local panelID = self:id(color, "panel")
+    local inputID = self:id(color, "input")
+    local statusID = self:id(color, "status")
+    local importID = self:id(color, "import")
+    local clearID = self:id(color, "clear")
+    local cancelID = self:id(color, "cancel")
+
+    local closeCallback = self:callbackName(color, "close")
+    local inputCallback = self:callbackName(color, "input")
+    local importCallback = self:callbackName(color, "import")
+    local clearCallback = self:callbackName(color, "clear")
+    local cancelCallback = self:callbackName(color, "cancel")
+
+    return [[
+  <Panel id="]] .. panelID .. [["
+         width="]] .. tostring(CONFIG.ui.panelWidth) .. [[" height="]] .. tostring(CONFIG.ui.panelHeight) .. [["
+         visibility="]] .. color .. [["
+         rectAlignment="MiddleCenter"
+         allowDragging="true"
+         returnToOriginalPositionWhenReleased="false"
+         active="false">
+
+    <Image image="]] .. self.assetName .. [[" color="rgba(0.07,0.07,0.085,0.98)"
+           preserveAspect="false" rectAlignment="MiddleCenter"
+           width="]] .. tostring(CONFIG.ui.panelWidth) .. [[" height="]] .. tostring(CONFIG.ui.panelHeight) .. [["
+           raycastTarget="false" />
+
+    <Image image="]] .. self.assetName .. [[" color="rgba(0.31,0.63,0.31,0.95)"
+           preserveAspect="false" rectAlignment="UpperLeft"
+           offsetXY="0 0" width="]] .. tostring(CONFIG.ui.panelWidth) .. [[" height="4"
+           raycastTarget="false" />
+
+    <Text text="MTG Deck Importer" fontSize="24" fontStyle="Bold" color="#E6E6E6"
+          alignment="MiddleLeft" rectAlignment="UpperLeft"
+          offsetXY="20 -14" width="400" height="36" />
+
+    <Text text="v]] .. SCRIPT_VERSION .. [[" fontSize="14" color="#777777"
+          alignment="MiddleLeft" rectAlignment="UpperLeft"
+          offsetXY="244 -20" width="100" height="24" />
+
+    <Button onClick="]] .. guid .. [[/]] .. closeCallback .. [["
+            text="X" fontSize="18" fontStyle="Bold"
+            rectAlignment="UpperLeft" offsetXY="610 -10" width="30" height="30"
+            colors="rgba(0.63,0.16,0.16,0.9)|rgba(0.86,0.24,0.24,1)|rgba(0.47,0.12,0.12,0.9)|rgba(0.31,0.08,0.08,0.5)"
+            textColor="#DDDDDD" />
+
+    <Text text="Paste your deck list below:" fontSize="16" color="#AAAAAA"
+          alignment="MiddleLeft" rectAlignment="UpperLeft"
+          offsetXY="20 -54" width="300" height="22" />
+
+    <Text text="[?]" fontSize="16" color="#6699EE"
+          alignment="MiddleLeft" rectAlignment="UpperLeft"
+          offsetXY="320 -54" width="30" height="22"
+          tooltipPosition="Left" tooltipBackgroundColor="rgb(0,0,0)"
+          tooltip="Supported formats:&#10;1. Simple: 4 Lightning Bolt&#10;2. With x: 4x Lightning Bolt&#10;3. .dec: 1 [M10] Lightning Bolt&#10;4. Arena: 1 Lightning Bolt (M10) 146&#10;5. Name only: Lightning Bolt&#10;&#10;Sections:&#10;  Main / Deck / Mainboard&#10;  Sideboard / Commander / Companion&#10;  Maybeboard is parsed but intentionally skipped&#10;  // Sideboard and SB: prefixes are supported&#10;&#10;A blank line after main-deck cards starts the sideboard.&#10;DFC entries may use the front-face name." />
+
+    <Image image="]] .. self.assetName .. [[" color="rgba(0.11,0.11,0.125,0.99)"
+           preserveAspect="false" rectAlignment="UpperLeft"
+           offsetXY="20 -82" width="610" height="395" raycastTarget="false" />
+
+    <InputField id="]] .. inputID .. [["
+                onEndEdit="]] .. guid .. [[/]] .. inputCallback .. [["
+                onValueChanged="]] .. guid .. [[/]] .. inputCallback .. [["
+                lineType="MultiLineNewLine"
+                characterLimit="]] .. tostring(CONFIG.importer.maxInputCharacters) .. [["
+                placeholder="4 Lightning Bolt&#10;4 Counterspell&#10;2 Treasure Map&#10;...&#10;&#10;Sideboard&#10;2 Negate"
+                fontSize="16" rectAlignment="UpperLeft"
+                offsetXY="20 -82" width="610" height="395"
+                colors="rgba(0.11,0.11,0.125,0.99)|rgba(0.13,0.13,0.15,1)|rgba(0.11,0.11,0.125,0.99)|rgba(0.09,0.09,0.1,0.6)"
+                textColor="#D0D0D0"
+                caretWidth="2" caretColor="#88CC88"
+                selectionColor="rgba(0.31,0.55,0.31,0.4)" />
+
+    <Text id="]] .. statusID .. [[" text="Ready." fontSize="14" color="#CCCCCC"
+          alignment="MiddleLeft" rectAlignment="UpperLeft"
+          offsetXY="20 -487" width="600" height="52" />
+
+    <Button id="]] .. clearID .. [[" onClick="]] .. guid .. [[/]] .. clearCallback .. [["
+            text="Clear" fontSize="16"
+            rectAlignment="UpperLeft" offsetXY="370 -548" width="80" height="36"
+            colors="rgba(0.22,0.22,0.24,0.95)|rgba(0.29,0.29,0.32,1)|rgba(0.18,0.18,0.20,0.95)|rgba(0.14,0.14,0.16,0.5)"
+            textColor="#AAAAAA" />
+
+    <Button id="]] .. cancelID .. [[" onClick="]] .. guid .. [[/]] .. cancelCallback .. [["
+            text="Cancel" fontSize="16" interactable="false"
+            rectAlignment="UpperLeft" offsetXY="458 -548" width="82" height="36"
+            colors="rgba(0.48,0.22,0.08,0.95)|rgba(0.67,0.31,0.11,1)|rgba(0.37,0.16,0.05,0.95)|rgba(0.22,0.10,0.03,0.5)"
+            textColor="#FFE0C0" />
+
+    <Button id="]] .. importID .. [[" onClick="]] .. guid .. [[/]] .. importCallback .. [["
+            text="IMPORT" fontSize="19" fontStyle="Bold"
+            rectAlignment="UpperLeft" offsetXY="548 -546" width="82" height="40"
+            colors="rgba(0.12,0.43,0.12,0.95)|rgba(0.16,0.59,0.16,1)|rgba(0.10,0.35,0.10,0.95)|rgba(0.08,0.24,0.08,0.5)"
+            textColor="#DDFFDD" />
+
+    <Text text="Scryfall API  |  Exact-print matching  |  MTG Deck Box DFC compatible"
+          fontSize="12" color="#555555" alignment="MiddleCenter"
+          rectAlignment="UpperLeft" offsetXY="20 -591" width="610" height="20" />
+  </Panel>
+]]
+end
+
+function UIManager:buildXML()
+    local panels = {}
+    for _, color in ipairs(PLAYER_COLORS) do
+        table.insert(panels, self:buildPlayerPanel(color))
+    end
+
+    return '<Panel id="' .. self.rootID .. '" active="true">\n' ..
+        table.concat(panels, "\n") ..
+        "\n</Panel>"
+end
+
+function UIManager:waitUntilNotLoading(callback, attemptsRemaining)
+    attemptsRemaining = attemptsRemaining or 200
+
+    if not UI.loading then
+        callback(true)
+        return
+    end
+
+    if attemptsRemaining <= 0 then
+        callback(false)
+        return
+    end
+
+    Wait.time(function()
+        self:waitUntilNotLoading(callback, attemptsRemaining - 1)
+    end, 0.05)
+end
+
+function UIManager:applyPlayerState(color)
+    if not self.ready then return end
+
+    UI.setAttribute(self:id(color, "panel"), "active", self.panelOpen[color] and "true" or "false")
+    UI.setAttribute(self:id(color, "input"), "text", self.drafts[color] or "")
+    UI.setAttribute(self:id(color, "status"), "text", self.statusText[color] or "Ready.")
+    UI.setAttribute(self:id(color, "status"), "color", self.statusColor[color] or "#CCCCCC")
+    self:setBusy(color, self.busy[color] == true)
+end
+
+function UIManager:applyAllState()
+    for _, color in ipairs(PLAYER_COLORS) do
+        self:applyPlayerState(color)
+    end
+end
+
+function UIManager:install(retryCount)
+    retryCount = retryCount or 0
+    if self.installing then return end
+
+    self.installing = true
+    self.ready = false
+    self.installGeneration = self.installGeneration + 1
+    local generation = self.installGeneration
+
+    self:waitUntilNotLoading(function(readyToWrite)
+        if generation ~= self.installGeneration then return end
+
+        if not readyToWrite then
+            self.installing = false
+            logMessage("error", "Global UI stayed busy; importer UI could not be installed.")
+            return
+        end
+
+        local existingXML = UI.getXml() or ""
+        local cleanedXML = self:removeOwnedUI(existingXML)
+        local combinedXML = cleanedXML .. "\n" .. self:buildXML()
+        local assets = self:mergeAssets(UI.getCustomAssets() or {})
+
+        local ok, err = pcall(function()
+            UI.setXml(combinedXML, assets)
+        end)
+
+        if not ok then
+            self.installing = false
+            logMessage("error", "Could not set importer UI XML: " .. tostring(err))
+            return
+        end
+
+        self:waitUntilNotLoading(function(writeFinished)
+            if generation ~= self.installGeneration then return end
+            self.installing = false
+
+            if not writeFinished then
+                logMessage("error", "Importer UI did not finish loading.")
+                return
+            end
+
+            local currentXML = UI.getXml() or ""
+            if not currentXML:find('id="' .. self.rootID .. '"', 1, true) then
+                if retryCount < 3 then
+                    Wait.time(function() self:install(retryCount + 1) end, 0.15)
+                else
+                    logMessage("error", "Importer UI was overwritten by another UI update.")
+                end
+                return
+            end
+
+            self.ready = true
+            self:applyAllState()
+        end)
+    end)
+end
+
+function UIManager:setStatus(color, text, hexColor)
+    self.statusText[color] = tostring(text or "")
+    self.statusColor[color] = hexColor or "#CCCCCC"
+
+    if self.ready then
+        UI.setAttribute(self:id(color, "status"), "text", self.statusText[color])
+        UI.setAttribute(self:id(color, "status"), "color", self.statusColor[color])
+    end
+end
+
+function UIManager:setBusy(color, busy)
+    self.busy[color] = busy == true
+    if not self.ready then return end
+
+    local normalInteractable = busy and "false" or "true"
+    UI.setAttribute(self:id(color, "input"), "interactable", normalInteractable)
+    UI.setAttribute(self:id(color, "clear"), "interactable", normalInteractable)
+    UI.setAttribute(self:id(color, "import"), "interactable", normalInteractable)
+    UI.setAttribute(self:id(color, "cancel"), "interactable", busy and "true" or "false")
+end
+
+function UIManager:show(color)
+    if not containsValue(PLAYER_COLORS, color) then
+        broadcast(color, "Unsupported player color for importer UI.", "error")
+        return
+    end
+
+    self.panelOpen[color] = true
+
+    if self.ready then
+        UI.setAttribute(self:id(color, "panel"), "active", "true")
+    else
+        self:install()
+        broadcast(color, "Importer UI is loading; click the importer again if it does not open automatically.", "info")
+    end
+end
+
+function UIManager:hide(color)
+    self.panelOpen[color] = false
+    if self.ready then
+        UI.setAttribute(self:id(color, "panel"), "active", "false")
+    end
+end
+
+function UIManager:clearDraft(color)
+    if self.busy[color] then return end
+    self.drafts[color] = ""
+
+    if self.ready then
+        UI.setAttribute(self:id(color, "input"), "text", "")
+    end
+
+    self:setStatus(color, "Ready.", "#CCCCCC")
+end
+
+function UIManager:registerCallbacks()
+    for _, color in ipairs(PLAYER_COLORS) do
+        local fixedColor = color
+
+        _G[self:callbackName(color, "close")] = function()
+            UIManager:hide(fixedColor)
+        end
+
+        _G[self:callbackName(color, "input")] = function(_, value, _)
+            if not UIManager.busy[fixedColor] then
+                UIManager.drafts[fixedColor] = tostring(value or "")
+            end
+        end
+
+        _G[self:callbackName(color, "import")] = function()
+            if ImportManager then
+                ImportManager:start(UIManager.drafts[fixedColor] or "", fixedColor)
+            end
+        end
+
+        _G[self:callbackName(color, "clear")] = function()
+            UIManager:clearDraft(fixedColor)
+        end
+
+        _G[self:callbackName(color, "cancel")] = function()
+            if ImportManager then ImportManager:cancel(fixedColor) end
         end
     end
 end
 
+function UIManager:initialize(host, restoredDrafts)
+    self.host = host
+    self.guid = host.getGUID()
+    self.rootID = "mtgdi_" .. self.guid .. "_root"
+    self.assetName = "mtgdi_bg_" .. self.guid
+    self.drafts = restoredDrafts or {}
+
+    for _, color in ipairs(PLAYER_COLORS) do
+        self.drafts[color] = tostring(self.drafts[color] or "")
+        self.panelOpen[color] = false
+        self.statusText[color] = "Ready."
+        self.statusColor[color] = "#CCCCCC"
+        self.busy[color] = false
+    end
+
+    self:registerCallbacks()
+    self:install()
+end
+
+function UIManager:remove()
+    if not self.rootID or UI.loading then return end
+
+    local existingXML = UI.getXml() or ""
+    local cleanedXML = self:removeOwnedUI(existingXML)
+
+    if cleanedXML ~= existingXML then
+        pcall(function()
+            UI.setXml(cleanedXML, UI.getCustomAssets() or {})
+        end)
+    end
+end
 
 -- ============================================================
 --  Import Orchestrator
---  Coordinates parsing, fetching, and spawning
 -- ============================================================
 
-local function startImport(deckText, playerColor)
-    if not deckText or trim(deckText) == "" then
-        broadcastToColor("Please paste a deck list first.", playerColor, {1, 0.3, 0.3})
-        return
+ImportManager = {
+    jobs = {},
+    nextJobID = 0,
+}
+
+function ImportManager:get(color)
+    return self.jobs[color]
+end
+
+function ImportManager:isCurrent(job)
+    return job and self.jobs[job.playerColor] == job and not job.finished and not job.cancelled
+end
+
+function ImportManager:anyActive()
+    return next(self.jobs) ~= nil
+end
+
+function ImportManager:update(job, message, hexColor, shouldBroadcast)
+    if not self:isCurrent(job) then return end
+    UIManager:setStatus(job.playerColor, message, hexColor or "#FFCC00")
+    if shouldBroadcast then broadcast(job.playerColor, message, "info") end
+end
+
+function ImportManager:cleanupSpawned(job)
+    if CONFIG.importer.cleanupPartialSpawnsOnFailure and job and job.spawnedObjects then
+        DeckSpawner.destroyObjects(job.spawnedObjects)
+        job.spawnedObjects = {}
+    end
+end
+
+function ImportManager:finishFailure(job, message, kind)
+    if not job or self.jobs[job.playerColor] ~= job then return end
+
+    job.finished = true
+    self.jobs[job.playerColor] = nil
+    RequestScheduler:cancelTag(job.tag)
+    self:cleanupSpawned(job)
+
+    UIManager:setBusy(job.playerColor, false)
+    UIManager:setStatus(job.playerColor, tostring(message), "#FF6666")
+    broadcast(job.playerColor, tostring(message), kind or "error")
+end
+
+function ImportManager:finishSuccess(job, result)
+    if not self:isCurrent(job) then return end
+
+    job.finished = true
+    self.jobs[job.playerColor] = nil
+    RequestScheduler:cancelTag(job.tag)
+
+    local message = "Import complete: " .. tostring(result.built) .. "/" ..
+        tostring(result.requested) .. " cards spawned in " .. tostring(result.objectCount) .. " object(s)."
+
+    if result.missing > 0 then
+        message = message .. " Missing " .. tostring(result.missing) .. " card(s)."
     end
 
-    -- Prevent concurrent imports per player
-    if importState[playerColor] then
-        broadcastToColor("An import is already in progress. Please wait.", playerColor, {1, 0.6, 0.2})
-        return
+    if job.parseResult.skippedMaybeboardCards > 0 then
+        message = message .. " Skipped " .. tostring(job.parseResult.skippedMaybeboardCards) .. " maybeboard card(s)."
     end
-    importState[playerColor] = true
 
-    broadcastToColor("Parsing deck list...", playerColor, {1, 1, 0.4})
+    if #job.parseResult.warnings > 0 then
+        message = message .. " Parser warnings: " .. tostring(#job.parseResult.warnings) .. "."
+    end
 
-    local sections = DeckParser.parse(deckText)
+    local missingDetail = ""
+    if #result.missingNames > 0 then
+        missingDetail = " Missing: " .. joinLimited(result.missingNames, 12, 300) .. "."
+    end
 
-    -- Count total cards
+    UIManager:setBusy(job.playerColor, false)
+    UIManager:setStatus(
+        job.playerColor,
+        message .. missingDetail,
+        result.missing > 0 and "#FFB45E" or "#66FF66"
+    )
+    broadcast(job.playerColor, message, result.missing > 0 and "warning" or "success")
+
+    if missingDetail ~= "" then
+        broadcast(job.playerColor, trim(missingDetail), "warning")
+    end
+
+    if #result.buildErrors > 0 then
+        broadcast(
+            job.playerColor,
+            "Card build warnings: " .. joinLimited(result.buildErrors, 6, 350),
+            "warning"
+        )
+    end
+end
+
+function ImportManager:safeJobInvoke(job, label, callback)
+    if not self:isCurrent(job) then return false end
+
+    local ok, err = pcall(callback)
+    if not ok then
+        self:finishFailure(job, "Importer internal error during " .. label .. ": " .. tostring(err), "error")
+        return false
+    end
+
+    return true
+end
+
+function ImportManager:validateParsedDeck(job)
+    local parseResult = job.parseResult
+
+    if #parseResult.errors > 0 then
+        return false, joinLimited(parseResult.errors, 5, 600)
+    end
+
     local totalCards = 0
-    local sectionNames = {"main", "sideboard", "commander", "companion"}
-    for _, sName in ipairs(sectionNames) do
-        for _, entry in ipairs(sections[sName]) do
+    local totalUnique = 0
+
+    job.dedupedSections = {}
+    job.countMaps = {}
+    job.totalBatches = 0
+
+    for _, sectionName in ipairs(FETCH_SECTION_ORDER) do
+        local entries = parseResult.sections[sectionName] or {}
+        local deduped, countMap = ScryfallFetcher.deduplicateEntries(entries)
+
+        job.dedupedSections[sectionName] = deduped
+        job.countMaps[sectionName] = countMap
+        totalUnique = totalUnique + #deduped
+
+        if #deduped > 0 then
+            job.totalBatches = job.totalBatches + math.ceil(#deduped / math.min(CONFIG.scryfall.batchSize, 75))
+        end
+
+        for _, entry in ipairs(entries) do
             totalCards = totalCards + entry.count
         end
     end
 
     if totalCards == 0 then
-        broadcastToColor("No cards found in the deck list. Check your format.", playerColor, {1, 0.3, 0.3})
-        importState[playerColor] = nil
+        return false, "No importable cards were found. Maybeboard entries are intentionally skipped."
+    end
+
+    if totalCards > CONFIG.importer.maxTotalCards then
+        return false, "The deck requests " .. tostring(totalCards) .. " cards, exceeding the limit of " ..
+            tostring(CONFIG.importer.maxTotalCards) .. "."
+    end
+
+    if totalUnique > CONFIG.importer.maxUniqueCards then
+        return false, "The deck contains " .. tostring(totalUnique) .. " unique card references, exceeding the limit of " ..
+            tostring(CONFIG.importer.maxUniqueCards) .. "."
+    end
+
+    job.totalCards = totalCards
+    job.totalUnique = totalUnique
+    return true
+end
+
+function ImportManager:fetchSections(job, sectionIndex)
+    if not self:isCurrent(job) then return end
+
+    if sectionIndex > #FETCH_SECTION_ORDER then
+        self:buildAndSpawn(job)
         return
     end
 
-    -- Count unique cards per section
-    local uniqueCounts = {}
-    for _, sName in ipairs(sectionNames) do
-        local deduped = ScryfallFetcher.deduplicateEntries(sections[sName])
-        uniqueCounts[sName] = #deduped
-    end
+    local sectionName = FETCH_SECTION_ORDER[sectionIndex]
+    local entries = job.dedupedSections[sectionName] or {}
 
-    local totalUnique = 0
-    for _, c in pairs(uniqueCounts) do totalUnique = totalUnique + c end
-
-    broadcastToColor("Found " .. totalCards .. " cards (" .. totalUnique .. " unique). Fetching from Scryfall...", playerColor, {1, 1, 0.4})
-
-    -- Fetch each section
-    local cardMaps = {}
-    local countMaps = {}
-    local dedupedSections = {}
-    local sectionsToFetch = {}
-
-    for _, sName in ipairs(sectionNames) do
-        if #sections[sName] > 0 then
-            local deduped, cMap = ScryfallFetcher.deduplicateEntries(sections[sName])
-            dedupedSections[sName] = deduped
-            countMaps[sName] = cMap
-            table.insert(sectionsToFetch, sName)
-        end
-    end
-
-    local sectionsCompleted = 0
-    local totalSections = #sectionsToFetch
-
-    local function onSectionComplete(sName, cMap)
-        cardMaps[sName] = cMap
-        sectionsCompleted = sectionsCompleted + 1
-
-        if sectionsCompleted >= totalSections then
-            -- All sections fetched — build and spawn
-            broadcastToColor("Building deck objects...", playerColor, {1, 1, 0.4})
-
-            -- Reconstruct original (non-deduped) sections for buildDeck using deduped entries
-            -- buildDeck iterates unique entries and uses countMap for copies
-            local buildSections = { main = {}, sideboard = {}, commander = {}, companion = {} }
-            for _, sn in ipairs(sectionNames) do
-                buildSections[sn] = dedupedSections[sn] or {}
-            end
-
-            DeckSpawner.spawnImportedDeck(buildSections, cardMaps, countMaps, playerColor, "Imported Deck")
-            importState[playerColor] = nil
-
-            broadcastToColor("Deck import complete!", playerColor, {0.3, 1, 0.3})
-        end
-    end
-
-    -- Fetch sections sequentially to respect Scryfall rate limits
-    local function fetchNextSection(index)
-        if index > totalSections then return end
-
-        local sName = sectionsToFetch[index]
-        local displayName = sName:sub(1, 1):upper() .. sName:sub(2)
-
-        ScryfallFetcher.fetchAll(dedupedSections[sName], playerColor, displayName, function(cMap)
-            onSectionComplete(sName, cMap)
-            Wait.time(function()
-                fetchNextSection(index + 1)
-            end, config.requestSpacingSeconds)
-        end)
-    end
-
-    fetchNextSection(1)
-end
-
-
--- ============================================================
---  XML UI System
---  Screen-space draggable panel per player color
--- ============================================================
-
-local uiBuilt = {}     -- color -> true if UI panel exists
-local deckText = {}     -- color -> current text in input field
-
-local function getUIPanelId(color)
-    return "deck-import-" .. color
-end
-
-local function getUIInputId(color)
-    return color .. "-deck-input"
-end
-
-local function getUIStatusId(color)
-    return color .. "-deck-status"
-end
-
-local function showUI(color)
-    UI.setAttribute(getUIPanelId(color), "active", "true")
-end
-
-local function hideUI(color)
-    UI.setAttribute(getUIPanelId(color), "active", "false")
-end
-
-local function setUIStatus(color, text, hexColor)
-    UI.setAttribute(getUIStatusId(color), "text", text or "")
-    UI.setAttribute(getUIStatusId(color), "color", hexColor or "#FFFFFF")
-end
-
-local function buildUIForPlayer(color)
-    if uiBuilt[color] then
-        showUI(color)
+    if #entries == 0 then
+        job.cardMaps[sectionName] = {}
+        job.missingEntries[sectionName] = {}
+        self:fetchSections(job, sectionIndex + 1)
         return
     end
 
-    -- Register callbacks
-    local closeCallbackName = color .. "_deck_close"
-    local inputCallbackName = color .. "_deck_input"
-    local importCallbackName = color .. "_deck_import"
-    local clearCallbackName = color .. "_deck_clear"
+    self:update(
+        job,
+        "Fetching " .. SECTION_LABELS[sectionName] .. " from Scryfall...",
+        "#FFCC00",
+        false
+    )
 
-    _G[closeCallbackName] = function()
-        hideUI(color)
-    end
+    ScryfallFetcher.fetchAll(
+        entries,
+        job.tag,
+        function() return ImportManager:isCurrent(job) end,
+        function(batchIndex, totalSectionBatches)
+            if not ImportManager:isCurrent(job) then return end
+            job.completedBatches = job.completedBatches + 1
 
-    _G[inputCallbackName] = function(_, text, _)
-        deckText[color] = text
-    end
+            ImportManager:update(
+                job,
+                "Fetching " .. SECTION_LABELS[sectionName] .. ": batch " ..
+                tostring(batchIndex) .. "/" .. tostring(totalSectionBatches) ..
+                " (overall " .. tostring(job.completedBatches) .. "/" .. tostring(job.totalBatches) .. ")",
+                "#FFCC00",
+                false
+            )
+        end,
+        function(cardMap, missingEntries, failure)
+            ImportManager:safeJobInvoke(job, "Scryfall response", function()
+                if failure then
+                    ImportManager:finishFailure(
+                        job,
+                        "Scryfall request failed (HTTP " .. tostring(failure.code or 0) .. "): " ..
+                        tostring(failure.message or "unknown error"),
+                        "error"
+                    )
+                    return
+                end
 
-    -- Live capture as the user types (onValueChanged fires per keystroke/paste)
-    local inputLiveCallbackName = color .. "_deck_input_live"
-    _G[inputLiveCallbackName] = function(_, text, _)
-        deckText[color] = text
-    end
-
-    _G[importCallbackName] = function()
-        local text = deckText[color] or ""
-        if trim(text) == "" then
-            setUIStatus(color, "Please paste a deck list first.", "#FF6666")
-            return
+                job.cardMaps[sectionName] = cardMap or {}
+                job.missingEntries[sectionName] = missingEntries or {}
+                ImportManager:fetchSections(job, sectionIndex + 1)
+            end)
         end
-        setUIStatus(color, "Importing...", "#FFCC00")
-        hideUI(color)
-        startImport(text, color)
-    end
-
-    _G[clearCallbackName] = function()
-        deckText[color] = ""
-        local inputId = getUIInputId(color)
-        UI.setValue(inputId, "")
-        UI.setAttribute(inputId, "text", "")
-        setUIStatus(color, "", "#FFFFFF")
-    end
-
-    -- Build raw XML string — TTS reliably respects color attributes in raw XML
-    -- whereas the Lua table API silently drops them on certain elements.
-    local guid = self.getGUID()
-    local panelId = getUIPanelId(color)
-    local inputId = getUIInputId(color)
-    local statusId = getUIStatusId(color)
-
-    -- Use <Image image="importer_bg"> with dark color tint for backgrounds.
-    -- This is the only reliable way to get dark backgrounds in TTS global UI.
-    -- Panel/VerticalLayout color attributes do NOT render in global UI.
-    local xmlStr = [[
-<Panel id="]] .. panelId .. [["
-       width="620" height="580"
-       visibility="]] .. color .. [["
-       allowDragging="true"
-       returnToOriginalPositionWhenReleased="false"
-       active="true">
-
-  <!-- Dark background (image tinted near-black) -->
-  <Image image="importer_bg" color="rgba(0.07,0.07,0.085,0.97)"
-         preserveAspect="false" rectAlignment="MiddleCenter"
-         width="620" height="580" raycastTarget="false" />
-
-  <!-- Top accent bar -->
-  <Image image="importer_bg" color="rgba(0.31,0.63,0.31,0.9)"
-         preserveAspect="false" rectAlignment="UpperLeft"
-         offsetXY="0 0" width="620" height="4" raycastTarget="false" />
-
-  <!-- Title -->
-  <Text text="MTG Deck Importer" fontSize="24" fontStyle="Bold" color="#E0E0E0"
-        alignment="MiddleLeft" rectAlignment="UpperLeft"
-        offsetXY="20 -14" width="400" height="36" />
-
-  <!-- Version -->
-  <Text text="v]] .. AutoUpdater.version .. [["
-        fontSize="14" color="#707070" alignment="MiddleLeft"
-        rectAlignment="UpperLeft" offsetXY="240 -20" width="100" height="24" />
-
-  <!-- Close button -->
-  <Button onClick="]] .. guid .. "/" .. closeCallbackName .. [["
-          text="X" fontSize="18" fontStyle="Bold"
-          rectAlignment="UpperLeft" offsetXY="580 -10" width="30" height="30"
-          colors="rgba(0.63,0.16,0.16,0.9)|rgba(0.86,0.24,0.24,1)|rgba(0.47,0.12,0.12,0.9)|rgba(0.31,0.08,0.08,0.5)"
-          textColor="#DDDDDD" />
-
-  <!-- Instructions label -->
-  <Text text="Paste your deck list below:" fontSize="16" color="#AAAAAA"
-        alignment="MiddleLeft" rectAlignment="UpperLeft"
-        offsetXY="20 -54" width="300" height="22" />
-
-  <!-- Format help tooltip -->
-  <Text text="[?]" fontSize="16" color="#5588DD"
-        alignment="MiddleLeft" rectAlignment="UpperLeft"
-        offsetXY="320 -54" width="30" height="22"
-        tooltipPosition="Left" tooltipBackgroundColor="rgb(0,0,0)"
-        tooltip="Supported formats:&#10;1. Simple: 4 Lightning Bolt&#10;2. With x: 4x Lightning Bolt&#10;3. .dec: 1 [M10] Lightning Bolt&#10;4. Arena: 1 Lightning Bolt (M10) 146&#10;5. Name only: Lightning Bolt&#10;&#10;Section headers:&#10;  Sideboard / Commander / Companion&#10;  // Sideboard (comment-style)&#10;  SB: 4 Lightning Bolt (inline prefix)&#10;&#10;Blank line = sideboard separator (Arena).&#10;DFC: use front face name." />
-
-  <!-- Input field dark background -->
-  <Image image="importer_bg" color="rgba(0.11,0.11,0.125,0.98)"
-         preserveAspect="false" rectAlignment="UpperLeft"
-         offsetXY="20 -82" width="580" height="368" raycastTarget="false" />
-
-  <!-- Deck list input -->
-  <InputField id="]] .. inputId .. [["
-              onEndEdit="]] .. guid .. "/" .. inputCallbackName .. [["
-              onValueChanged="]] .. guid .. "/" .. inputLiveCallbackName .. [["
-              lineType="MultiLineNewline"
-              placeholder="4 Lightning Bolt&#10;4 Counterspell&#10;2 Treasure Map&#10;...&#10;&#10;Sideboard&#10;2 Negate"
-              fontSize="16" rectAlignment="UpperLeft"
-              offsetXY="20 -82" width="580" height="368"
-              colors="rgba(0.11,0.11,0.125,0.98)|rgba(0.13,0.13,0.15,1)|rgba(0.11,0.11,0.125,0.98)|rgba(0.09,0.09,0.1,0.6)"
-              textColor="#D0D0D0"
-              caretWidth="2"
-              caretColor="#88CC88"
-              selectionColor="rgba(0.31,0.55,0.31,0.4)" />
-
-  <!-- Status text -->
-  <Text id="]] .. statusId .. [["
-        text="" fontSize="15" color="#CCCCCC"
-        alignment="MiddleLeft" rectAlignment="UpperLeft"
-        offsetXY="20 -462" width="380" height="30" />
-
-  <!-- Clear button -->
-  <Button onClick="]] .. guid .. "/" .. clearCallbackName .. [["
-          text="Clear" fontSize="16"
-          rectAlignment="UpperLeft" offsetXY="410 -460" width="80" height="34"
-          colors="rgba(0.22,0.22,0.24,0.95)|rgba(0.29,0.29,0.32,1)|rgba(0.18,0.18,0.20,0.95)|rgba(0.14,0.14,0.16,0.5)"
-          textColor="#AAAAAA" />
-
-  <!-- Import button -->
-  <Button onClick="]] .. guid .. "/" .. importCallbackName .. [["
-          text="IMPORT" fontSize="20" fontStyle="Bold"
-          rectAlignment="UpperLeft" offsetXY="500 -456" width="100" height="40"
-          colors="rgba(0.12,0.43,0.12,0.95)|rgba(0.16,0.59,0.16,1)|rgba(0.10,0.35,0.10,0.95)|rgba(0.08,0.24,0.08,0.5)"
-          textColor="#DDFFDD" />
-
-  <!-- Bottom info -->
-  <Text text="Cards fetched from Scryfall API  |  Compatible with MTG Deck Box"
-        fontSize="12" color="#555555" alignment="MiddleCenter"
-        rectAlignment="UpperLeft" offsetXY="20 -505" width="580" height="20" />
-
-  <!-- Keyboard hint -->
-  <Text text="Tip: Paste with Ctrl+V, then click outside the text box before clicking Import."
-        fontSize="12" color="#555555" alignment="MiddleCenter"
-        rectAlignment="UpperLeft" offsetXY="20 -530" width="580" height="20" />
-
-</Panel>
-]]
-
-    -- Append to existing global XML (preserve other UI elements)
-    local existingXml = UI.getXml() or ""
-    UI.setXml(existingXml .. xmlStr)
-
-    uiBuilt[color] = true
+    )
 end
 
+function ImportManager:buildAndSpawn(job)
+    if not self:isCurrent(job) then return end
+
+    self:update(job, "Building Tabletop Simulator deck objects...", "#FFCC00", false)
+    job.phase = "spawning"
+
+    local label = job.parseResult.deckLabel or "Imported Deck"
+
+    DeckSpawner.spawnImportedDeck(
+        job,
+        job.dedupedSections,
+        job.cardMaps,
+        job.countMaps,
+        job.playerColor,
+        label,
+        function() return ImportManager:isCurrent(job) end,
+        function(index, total, sectionName)
+            ImportManager:update(
+                job,
+                "Spawning " .. SECTION_LABELS[sectionName] .. " (" .. tostring(index) .. "/" .. tostring(total) .. ")...",
+                "#FFCC00",
+                false
+            )
+        end,
+        function(result, spawnError)
+            ImportManager:safeJobInvoke(job, "TTS spawning", function()
+                if result and result.spawnedObjects then
+                    job.spawnedObjects = result.spawnedObjects
+                end
+
+                if spawnError then
+                    ImportManager:finishFailure(job, spawnError, "error")
+                    return
+                end
+
+                ImportManager:finishSuccess(job, result)
+            end)
+        end
+    )
+end
+
+function ImportManager:run(job)
+    if not self:isCurrent(job) then return end
+
+    self:update(job, "Parsing and validating deck list...", "#FFCC00", false)
+    job.parseResult = DeckParser.parse(job.deckText)
+
+    local valid, validationError = self:validateParsedDeck(job)
+    if not valid then
+        self:finishFailure(job, validationError, "error")
+        return
+    end
+
+    job.cardMaps = {}
+    job.missingEntries = {}
+    job.completedBatches = 0
+    job.phase = "fetching"
+
+    self:update(
+        job,
+        "Found " .. tostring(job.totalCards) .. " cards (" .. tostring(job.totalUnique) ..
+        " unique). Fetching from Scryfall...",
+        "#FFCC00",
+        true
+    )
+
+    self:fetchSections(job, 1)
+end
+
+function ImportManager:start(deckText, playerColor)
+    if self.jobs[playerColor] then
+        broadcast(playerColor, "An import is already running for you. Cancel it before starting another.", "warning")
+        return
+    end
+
+    deckText = tostring(deckText or "")
+
+    if trim(deckText) == "" then
+        UIManager:setStatus(playerColor, "Paste a deck list before importing.", "#FF6666")
+        broadcast(playerColor, "Paste a deck list before importing.", "error")
+        return
+    end
+
+    if #deckText > CONFIG.importer.maxInputCharacters then
+        local message = "The deck list contains " .. tostring(#deckText) .. " characters; the limit is " ..
+            tostring(CONFIG.importer.maxInputCharacters) .. "."
+        UIManager:setStatus(playerColor, message, "#FF6666")
+        broadcast(playerColor, message, "error")
+        return
+    end
+
+    self.nextJobID = self.nextJobID + 1
+    local job = {
+        id = self.nextJobID,
+        tag = "import:" .. tostring(self.nextJobID) .. ":" .. tostring(playerColor),
+        playerColor = playerColor,
+        deckText = deckText,
+        cancelled = false,
+        finished = false,
+        phase = "starting",
+        spawnedObjects = {},
+    }
+
+    self.jobs[playerColor] = job
+    UIManager:setBusy(playerColor, true)
+    UIManager:setStatus(playerColor, "Starting import...", "#FFCC00")
+
+    Wait.time(function()
+        if ImportManager:isCurrent(job) then
+            ImportManager:finishFailure(
+                job,
+                "Import timed out after " .. tostring(CONFIG.importer.importTimeoutSeconds) .. " seconds.",
+                "error"
+            )
+        end
+    end, CONFIG.importer.importTimeoutSeconds)
+
+    self:safeJobInvoke(job, "startup", function()
+        self:run(job)
+    end)
+end
+
+function ImportManager:cancel(playerColor)
+    local job = self.jobs[playerColor]
+    if not job then
+        UIManager:setStatus(playerColor, "No import is currently running.", "#CCCCCC")
+        return
+    end
+
+    job.cancelled = true
+    job.finished = true
+    self.jobs[playerColor] = nil
+    RequestScheduler:cancelTag(job.tag)
+    self:cleanupSpawned(job)
+
+    UIManager:setBusy(playerColor, false)
+    UIManager:setStatus(playerColor, "Import cancelled.", "#FFB45E")
+    broadcast(playerColor, "Deck import cancelled.", "warning")
+end
+
+isSystemBusy = function()
+    return ImportManager:anyActive() or RequestScheduler:isBusy()
+end
 
 -- ============================================================
---  TTS Lifecycle
+--  Persistence and Lifecycle
 -- ============================================================
 
-function onLoad()
-    AutoUpdater:run(self)
+local function restoreSavedData(savedData)
+    if not CONFIG.importer.persistDrafts then return {} end
 
-    -- Register a custom UI asset for background tinting.
-    -- Any image works — we tint it dark so content doesn't matter.
-    -- Merge with existing assets so we don't clobber other objects' assets.
-    local existing = UI.getCustomAssets() or {}
-    local hasAsset = false
-    for _, a in ipairs(existing) do
-        if a.name == "importer_bg" then hasAsset = true break end
-    end
-    if not hasAsset then
-        table.insert(existing, {
-            name = "importer_bg",
-            url = "https://steamusercontent-a.akamaihd.net/ugc/1647720103762682461/35EF6E87970E2A5D6581E7D96A99F8A575B7A15F/",
-        })
-        UI.setCustomAssets(existing)
+    local decoded = safeDecode(savedData or "")
+    if type(decoded) ~= "table" or type(decoded.drafts) ~= "table" then return {} end
+
+    local drafts = {}
+    for _, color in ipairs(PLAYER_COLORS) do
+        local draft = tostring(decoded.drafts[color] or "")
+        if #draft > CONFIG.importer.maxInputCharacters then
+            draft = draft:sub(1, CONFIG.importer.maxInputCharacters)
+        end
+        drafts[color] = draft
     end
 
+    return drafts
+end
+
+function onSave()
+    if not CONFIG.importer.persistDrafts or not UIManager then return "" end
+
+    local drafts = {}
+    for _, color in ipairs(PLAYER_COLORS) do
+        local value = tostring(UIManager.drafts[color] or "")
+        if value ~= "" then drafts[color] = value end
+    end
+
+    return safeEncode({
+        schema = 2,
+        version = SCRIPT_VERSION,
+        drafts = drafts,
+    }) or ""
+end
+
+function onLoad(savedData)
+    local guidSeed = tonumber(self.getGUID(), 16) or 0
+    math.randomseed(os.time() + guidSeed)
+
+    local drafts = restoreSavedData(savedData)
+    UIManager:initialize(self, drafts)
+
+    pcall(function() self.clearButtons() end)
     self.createButton({
         click_function = "onImporterClicked",
         function_owner = self,
-        position = {0, 0.1, 0},
+        position = { 0, 0.1, 0 },
         height = 800,
         width = 1000,
-        color = {1, 1, 1, 0},
-        tooltip = "MTG Deck Importer - Click to import a deck list",
+        color = { 1, 1, 1, 0 },
+        tooltip = "MTG Deck Importer v" .. SCRIPT_VERSION .. " - Click to import a deck list",
     })
+
+    AutoUpdater:run(self)
+    logMessage("info", "Loaded successfully.")
 end
 
-function onImporterClicked(_, color)
-    buildUIForPlayer(color)
+function onDestroy()
+    if UIManager then UIManager:remove() end
+end
+
+function onImporterClicked(_, playerColor)
+    if not playerColor or playerColor == "" then return end
+    UIManager:show(playerColor)
+end
+
+-- Optional callable function for a scripted button/context action.
+function checkForImporterUpdate(_, playerColor)
+    AutoUpdater:checkForUpdate(playerColor)
 end
 
 function noop() end
